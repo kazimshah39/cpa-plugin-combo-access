@@ -52,7 +52,7 @@ with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as package:
             package.write(file, file.relative_to(stage))
 with archive.open('rb') as stream:
     digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-archive.with_name('checksums.txt').write_text(f'{digest}  {archive.name}\n')
+archive.with_name('checksums.txt').write_bytes(f'{digest}  {archive.name}\n'.encode('ascii'))
 PY
 cp "$stage/$lib" "dist/cpa-combo-access-v${version}.$ext"
 printf 'dist/%s\ndist/checksums.txt\n' "$archive"

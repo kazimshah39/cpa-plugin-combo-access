@@ -25,9 +25,10 @@ base = '/v0/management/plugins/cpa-combo-access'
 resource = '/v0/resource/plugins/cpa-combo-access'
 native_host = os.environ.get('CPA_TEST_HOST')
 platform = os.environ.get('CPA_TEST_PLATFORM', 'linux/amd64')
+store_url = os.environ.get('CPA_TEST_STORE_URL')
 if native_host:
     native_host = pathlib.Path(native_host).resolve(strict=True)
-    assert 'CPA_TEST_ARTIFACT' in os.environ, 'Set CPA_TEST_ARTIFACT for a native test.'
+    assert store_url or 'CPA_TEST_ARTIFACT' in os.environ, 'Set CPA_TEST_ARTIFACT for a native test.'
 
 
 class Mock(http.server.BaseHTTPRequestHandler):
@@ -87,7 +88,8 @@ def run(tmp, mock):
     process = None
     logs_path = tmp / 'cpa.log'
     plugins.mkdir(parents=True)
-    shutil.copy2(artifact, plugins / artifact.name)
+    if not store_url:
+        shutil.copy2(artifact, plugins / artifact.name)
     (tmp / 'auths').mkdir()
     clients = ('allowed', 'other', 'default', 'empty', 'mixed', 'child')
     keys = {label: secrets.token_hex(20) for label in (*clients, 'invalid', 'management')}
@@ -99,20 +101,36 @@ def run(tmp, mock):
                             'keys': [{'api-key': 'mock-upstream'}], 'models': [{'name': m, 'alias': m} for m in ('primary','fallback','cut','bad','shared','alternate')]},
                             {'name': 'backup-provider', 'base-url': f'http://127.0.0.1:{mock.server_port}/backup/v1', 'keys': [{'api-key':'mock-backup'}], 'models': [{'name':'shared','alias':'shared'}]}]},
               'plugins': {'enabled': True, 'dir': config_root + '/plugins', 'configs': {'cpa-combo-access': {'enabled': True, 'state_file': config_root + '/plugins/data/settings.json'}}}}
+    if store_url:
+        config['plugins']['store-sources'] = [store_url]
+        config['plugins']['configs'] = {}
     (tmp / 'config.yaml').write_text(json.dumps(config))
 
-    def request(path, key=None, data=None, method=None, headers=None):
+    def request(path, key=None, data=None, method=None, headers=None, timeout=12):
         headers = {'Content-Type': 'application/json', **(headers or {})}
         if key:
             headers['Authorization'] = 'Bearer ' + keys[key]
         req = urllib.request.Request(origin + path, headers=headers, data=json.dumps(data).encode() if data is not None else None, method=method)
         try:
-            resp = urllib.request.urlopen(req, timeout=12)
+            resp = urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
             resp = exc
         with resp:
             raw = resp.read()
             return resp.status, json.loads(raw) if resp.headers.get('Content-Type', '').startswith('application/json') else raw
+
+    def wait_for(path, status=200):
+        for _ in range(80):
+            if process and process.poll() is not None:
+                raise AssertionError(f'Native CPA exited with code {process.returncode}')
+            try:
+                got, body = request(path, 'management')
+                if got == status:
+                    return body
+            except (urllib.error.URLError, TimeoutError):
+                pass
+            time.sleep(.15)
+        raise AssertionError(f'CPA did not return HTTP {status} for {path}')
 
     def start(settings_status=200):
         nonlocal process
@@ -121,16 +139,10 @@ def run(tmp, mock):
                 process = subprocess.Popen([str(native_host), '-config', str(tmp / 'config.yaml')], cwd=tmp, stdout=log, stderr=log)
         else:
             subprocess.run(['docker', 'run', '--rm', '-d', '--name', name, '--network', 'host', '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{tmp}:/test', image, './CLIProxyAPI', '-config', '/test/config.yaml'], check=True, capture_output=True)
-        for _ in range(80):
-            if process and process.poll() is not None:
-                raise AssertionError(f'Native CPA exited with code {process.returncode}')
-            try:
-                if request(base + '/settings', 'management')[0] == settings_status:
-                    return
-            except (urllib.error.URLError, TimeoutError):
-                pass
-            time.sleep(.15)
-        raise AssertionError('CPA did not load the plugin')
+        if settings_status is None:
+            wait_for('/healthz')
+        else:
+            wait_for(base + '/settings', settings_status)
 
     def stop():
         nonlocal process
@@ -164,7 +176,37 @@ def run(tmp, mock):
         return {item['id'] for item in body['data']}
 
     try:
-        start()
+        state_file = tmp / 'plugins/data/settings.json'
+        if store_url:
+            start(settings_status=None)
+            plugin_id = 'cpa-combo-access'
+            store_api = '/v8/management/plugins/store'
+            status, listing = request(store_api, 'management', timeout=60)
+            assert status == 200, (status, listing)
+            listing_entry = next(e for e in listing['plugins'] if e['id'] == plugin_id and e['source_url'] == store_url)
+            assert listing_entry['install_type'] == 'github-release' and not listing_entry['installed'], listing_entry
+            install = f"{store_api}/{plugin_id}/install?source={listing_entry['source_id']}"
+            assert request(install, method='POST')[0] in (401, 403)
+            status, result = request(install, 'management', method='POST', timeout=90)
+            version = os.environ.get('CPA_TEST_VERSION', '0.1.7')
+            assert status == 200 and result['id'] == plugin_id and result['status'] == 'installed', (status, result)
+            assert result['version'] == version and result['install_type'] == 'github-release', result
+            expected = list(plugins.glob(f'{plugin_id}-v{version}.*'))
+            assert len(expected) == 1 and expected[0].is_file()
+            if os.environ.get('CPA_TEST_LIBRARY_SHA256'):
+                assert hashlib.sha256(expected[0].read_bytes()).hexdigest() == os.environ['CPA_TEST_LIBRARY_SHA256']
+            if result['restart_required']:
+                stop(); start()
+            else:
+                wait_for(base + '/settings')
+            states = wait_for('/v8/management/plugins')
+            running = next(e for e in states['plugins'] if e['id'] == plugin_id)
+            assert running['metadata']['version'] == version and running['registered'] and running['enabled'], running
+            state_file = tmp / 'plugins/cpa-combo-access/settings.json'
+            assert state_file.is_file()
+            print(f'Native Plugin Store installed and registered GitHub release v{version}.', flush=True)
+        else:
+            start()
         assert request(base + '/settings')[0] in (401,403)
         assert request('/v1/models')[0] == 401
         assert b'CPA Combo Access' in request(resource + '/settings')[1]
@@ -320,7 +362,7 @@ def run(tmp, mock):
         print(f'Access matrix: {checked} inference cases across 8 credentials and 4 route/mode pairs; catalogs, identity isolation, live policy changes, and management access passed.', flush=True)
         print('Invalid saves, stale writes, no fallback after streaming starts, rename, reorder, disable, and restart persistence passed.', flush=True)
         stop()
-        (tmp / 'plugins/data/settings.json').write_text('{bad json')
+        state_file.write_text('{bad json')
         start(settings_status=503)
         assert not catalog('allowed') and invoke('fallback')[0] == 403
         print('Corrupt settings at startup: plugin stays loaded and access fails closed.', flush=True)
@@ -330,7 +372,8 @@ def run(tmp, mock):
         else:
             logs = subprocess.run(['docker', 'logs', name], capture_output=True, text=True, check=False)
             log_text = logs.stdout + logs.stderr
-        print('\n'.join(log_text.splitlines()[-35:]), flush=True)
+        lines = log_text.splitlines()
+        print('\n'.join(lines if len(lines) <= 115 else [*lines[:80], '…', *lines[-35:]]), flush=True)
         raise
     finally:
         stop()
