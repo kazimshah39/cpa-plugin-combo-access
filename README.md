@@ -19,7 +19,7 @@ Extract the library into CPA's `plugins/<goos>/<goarch>/` folder (for example, `
 
 ## Build from source
 
-Requires Go 1.26.10, Python 3.12, and a C compiler for the target. The project does not use local reference clones. The following commands build and test on Linux amd64:
+Requires Go 1.26.10, Python 3.12, and a C compiler for the target. The project does not use local reference clones. For Intel macOS, first run `bash scripts/prepare-darwin-amd64-go.sh /path/to/new/go-plugin` and put that toolchain's `bin` first on `PATH` when building the plugin. Do not use it to build the CPA host. The following commands build and test on Linux amd64:
 
 ```sh
 bash scripts/package.sh

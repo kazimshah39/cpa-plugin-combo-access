@@ -1,5 +1,7 @@
 # Third-party notices
 
+The Intel macOS build uses the Go TLS-slot workaround documented by [cpa-codex-weight-balancer v0.7.2](https://github.com/duanzhenyu/cpa-codex-weight-balancer/tree/v0.7.2/scripts). The build changes two constants in an isolated copy of the Go toolchain; the release archive includes the Go license and patent notice.
+
 The SHA-256 fallback and Management Center key-name storage reader in `web/app.js` are adapted from [Key Model Access v0.2.2](https://github.com/LTbinglingfeng/key-model-access/blob/v0.2.2/web/settings.js).
 
 MIT License
