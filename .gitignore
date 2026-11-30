@@ -1,0 +1,4 @@
+/reference/
+/dist/
+/.env
+/.env.local

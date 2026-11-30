@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CPA Combo Access</title>
+  <link rel="stylesheet" href="./style.css">
+  <script nonce="{{NONCE}}" src="./app.js" defer></script>
+</head>
+<body>
+<main>
+  <header class="intro"><h1>CPA Combo Access</h1><p>Create model combos and choose which API keys can use them.</p></header>
+  <section id="connect" class="panel connect" aria-labelledby="connect-title">
+    <h2 id="connect-title">Connect to CLIProxyAPI</h2>
+    <p class="muted small">This page connects automatically when you sign in to Management Center with Remember password enabled.</p>
+    <form id="login"><label for="password">Management key</label><input id="password" type="password" autocomplete="off" required><button class="primary">Connect</button></form>
+  </section>
+  <p id="message" role="status" class="notice" hidden></p>
+  <div id="workspace" hidden>
+    <nav class="tabs" aria-label="Plugin sections">
+      <button id="tab-combos" aria-pressed="true" aria-controls="combos">Combos</button>
+      <button id="tab-access" aria-pressed="false" aria-controls="access">Key Access</button>
+      <button id="reload" class="refresh">Reload</button>
+    </nav>
+    <section id="combos" aria-labelledby="tab-combos" class="split">
+      <aside><button id="add-combo" class="primary">New combo</button><ul id="combo-list" class="choices"></ul></aside>
+      <div class="panel">
+        <p id="empty-combo" class="muted">Select a combo or create one to get started.</p>
+        <form id="combo-editor" hidden>
+          <div class="bar"><h2 id="combo-title">New combo</h2><label class="check"><input id="enabled" type="checkbox"> Enabled</label></div>
+          <label for="name">Combo name</label><input id="name" required maxlength="80" pattern="[a-z0-9][a-z0-9\-]*" placeholder="standard-cost-daily-work" spellcheck="false">
+          <h3>Fallback order</h3><p class="muted small">Drag the handles to reorder models and combos. A child combo tries its models in its own order before the next entry.</p>
+          <p id="reorder-help" class="visually-hidden">Press Space or Enter to pick up a model, use the arrow keys to move it, and press Space or Enter to drop it. Press Escape to cancel.</p>
+          <div class="model-field">
+            <ol id="candidates" aria-label="Selected entries in fallback order" hidden></ol>
+            <div id="model-picker" class="model-picker">
+              <label for="model" class="visually-hidden">Add model or combo</label>
+              <div class="model-search">
+                <input id="model" type="text" role="combobox" aria-expanded="false" aria-controls="model-options" aria-autocomplete="list" placeholder="Search models, providers, or combos…" autocomplete="off" spellcheck="false">
+                <span class="picker-chevron" aria-hidden="true">⌄</span>
+              </div>
+              <div id="model-popup" class="model-popup" hidden>
+                <div id="model-options" role="listbox" aria-label="Available models and combos"></div>
+                <p id="model-empty" class="muted" hidden></p>
+              </div>
+              <span id="model-status" class="visually-hidden" role="status"></span>
+            </div>
+          </div>
+          <div class="actions"><button type="button" id="delete" class="danger">Delete</button><button class="primary">Save combo</button></div>
+          <div id="confirm-delete" class="confirm" hidden><p>Delete this combo and remove its grants from every key?</p><button type="button" id="cancel-delete">Cancel</button> <button type="button" id="do-delete" class="danger">Delete combo</button></div>
+        </form>
+      </div>
+    </section>
+    <section id="access" aria-labelledby="tab-access" class="panel" hidden>
+      <label for="key">API key</label><select id="key"></select>
+      <p id="no-keys" class="muted" hidden>No existing CPA client keys were found.</p>
+      <div id="grant-editor" hidden>
+        <p id="current-policy" class="muted"></p>
+        <div class="grants">
+          <div><h3>Allowed combos</h3><p class="muted small">None selected means no access to combos created here.</p><label class="check grant-all"><input id="all-combos" type="checkbox"> Select all combos</label><div id="combo-grants" class="check-list"></div></div>
+          <div><h3>Allowed direct models</h3><p class="muted small">None selected means no direct access. A model grant applies to that model ID across providers.</p><label for="filter" class="visually-hidden">Search direct models</label><input id="filter" type="search" placeholder="Search model IDs" autocomplete="off"><label class="check grant-all"><input id="all-models" type="checkbox"> <span id="all-models-label">Select all models</span></label><div id="direct-grants" class="check-list"></div></div>
+        </div>
+        <div class="actions"><button id="reset" class="danger">Remove saved rules</button><button id="save-grants" class="primary">Save access</button></div>
+        <div id="confirm-reset" class="confirm" hidden><p>Remove these rules? The key will regain its default direct-model access and lose access to combos created here.</p><button id="cancel-reset">Cancel</button> <button id="do-reset" class="danger">Remove rules</button></div>
+      </div>
+    </section>
+  </div>
+</main>
+</body>
+</html>
