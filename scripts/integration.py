@@ -102,7 +102,8 @@ def run(tmp, mock):
                             {'name': 'backup-provider', 'base-url': f'http://127.0.0.1:{mock.server_port}/backup/v1', 'keys': [{'api-key':'mock-backup'}], 'models': [{'name':'shared','alias':'shared'}]}]},
               'plugins': {'enabled': True, 'dir': config_root + '/plugins', 'configs': {'cpa-combo-access': {'enabled': True, 'state_file': config_root + '/plugins/data/settings.json'}}}}
     if store_url:
-        config['plugins']['store-sources'] = [store_url]
+        if store_url != 'official':
+            config['plugins']['store-sources'] = [store_url]
         config['plugins']['configs'] = {}
     (tmp / 'config.yaml').write_text(json.dumps(config))
 
@@ -183,7 +184,8 @@ def run(tmp, mock):
             store_api = '/v8/management/plugins/store'
             status, listing = request(store_api, 'management', timeout=60)
             assert status == 200, (status, listing)
-            listing_entry = next(e for e in listing['plugins'] if e['id'] == plugin_id and e['source_url'] == store_url)
+            listing_entry = next(e for e in listing['plugins'] if e['id'] == plugin_id and (
+                e['source_id'] == 'official' if store_url == 'official' else e['source_url'] == store_url))
             assert listing_entry['install_type'] == 'github-release' and not listing_entry['installed'], listing_entry
             install = f"{store_api}/{plugin_id}/install?source={listing_entry['source_id']}"
             assert request(install, method='POST')[0] in (401, 403)

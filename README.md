@@ -13,7 +13,7 @@ A key can call `standard-cost-daily-work` without being able to call its backing
 
 ## Install
 
-Use **Management Center → Plugin Store → CPA Combo Access → Install** once the official listing is live. For a manual install, download the archive for your platform from [GitHub Releases](https://github.com/kazimshah39/cpa-plugin-combo-access/releases/latest) and verify its SHA-256 against `checksums.txt`. Packages are provided for Linux, macOS, and Windows on amd64 and arm64. Use the plugin-enabled CLIProxyAPI build, not a `no-plugin` build.
+Use **Management Center → Plugin Store → CPA Combo Access → Install**. The plugin is listed in the [official store](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store/pull/420). For a manual install, download the archive for your platform from [GitHub Releases](https://github.com/kazimshah39/cpa-plugin-combo-access/releases/latest) and verify its SHA-256 against `checksums.txt`. Packages are provided for Linux, macOS, and Windows on amd64 and arm64. Use the plugin-enabled CLIProxyAPI build, not a `no-plugin` build.
 
 Extract the library into CPA's `plugins/<goos>/<goarch>/` folder (for example, `plugins/linux/amd64/`), and enable the plugin with the configuration below. Store installs configure the plugin automatically. On Linux, the release library requires glibc 2.28 or newer.
 
