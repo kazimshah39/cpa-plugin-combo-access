@@ -19,7 +19,7 @@ import (
 )
 
 const pluginID = "cpa-combo-access"
-const version = "0.1.7"
+const version = "0.1.10"
 const managementBase = "/v0/management/plugins/" + pluginID
 const resourceBase = "/v0/resource/plugins/" + pluginID
 const openAI = "openai"
@@ -287,7 +287,8 @@ func (a *application) catalog(raw []byte) (any, error) {
 	// Only add aliases for protocols this executor supports.
 	if s != nil && (req.SourceFormat == openAI || req.SourceFormat == responses) {
 		list := []string{}
-		for name := range s.byName {
+		for _, c := range s.byName {
+			name := c.Name
 			if !seen[name] && s.allows(scope, name) {
 				list = append(list, name)
 			}

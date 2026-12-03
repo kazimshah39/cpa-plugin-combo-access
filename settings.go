@@ -16,7 +16,7 @@ const settingsVersion = 1
 const maxSettingsSize = 1 << 20
 
 var (
-	aliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,79}$`)
+	aliasPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`)
 	idPattern    = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	scopePattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
@@ -72,7 +72,7 @@ type compiledGrants struct{ combos, models map[string]bool }
 type snapshot struct {
 	unavailable bool
 	settings    settings
-	byName      map[string]combo
+	byName      map[string]combo       // Lowercase lookup keys; combo.Name is the exact API ID.
 	plans       map[string][]candidate // Indexed by combo ID; contains only concrete model targets.
 	keys        map[string]compiledGrants
 }
@@ -97,13 +97,17 @@ func compileSettings(s settings, registered map[string]bool) (*snapshot, error) 
 	result := &snapshot{settings: s, byName: make(map[string]combo, len(s.Combos)), keys: make(map[string]compiledGrants, len(s.Keys))}
 	byID := make(map[string]combo, len(s.Combos))
 	for i, c := range s.Combos {
-		if !aliasPattern.MatchString(c.Name) || c.Name == "auto" {
-			return nil, fmt.Errorf("combo %d: use a lowercase name with letters, numbers and hyphens; auto is reserved", i+1)
+		nameKey := strings.ToLower(c.Name)
+		if !aliasPattern.MatchString(c.Name) {
+			return nil, fmt.Errorf("combo %d: use 1–80 characters, start with a letter or number, and use only A–Z, a–z, 0–9, hyphens, underscores, or dots", i+1)
+		}
+		if nameKey == "auto" {
+			return nil, fmt.Errorf("combo name %q is reserved", c.Name)
 		}
 		if _, exists := byID[c.ID]; exists || !idPattern.MatchString(c.ID) {
 			return nil, fmt.Errorf("combo %q has a missing or duplicate ID", c.Name)
 		}
-		if _, exists := result.byName[c.Name]; exists || registered[c.Name] {
+		if _, exists := result.byName[nameKey]; exists || registered[nameKey] {
 			return nil, fmt.Errorf("model name %q is already in use", c.Name)
 		}
 		if len(c.Models) > 20 || (c.Enabled && len(c.Models) == 0) {
@@ -114,7 +118,7 @@ func compileSettings(s settings, registered map[string]bool) (*snapshot, error) 
 			s.Combos[i] = c
 		}
 		byID[c.ID] = c
-		result.byName[c.Name] = c
+		result.byName[nameKey] = c
 	}
 	for _, c := range s.Combos {
 		seen := map[candidate]bool{}

@@ -18,7 +18,7 @@ import urllib.error
 
 root = pathlib.Path(__file__).resolve().parents[1]
 image = os.environ.get('CPA_TEST_IMAGE', 'eceasy/cli-proxy-api@sha256:29717a242f16aa12256b36a2d86f5ac7bbfe2dd002f23ce66eeb27fddbc096c0')
-artifact = pathlib.Path(os.environ.get('CPA_TEST_ARTIFACT', root / 'dist/cpa-combo-access-v0.1.7.so'))
+artifact = pathlib.Path(os.environ.get('CPA_TEST_ARTIFACT', root / 'dist/cpa-combo-access-v0.1.10.so'))
 name = 'cpa-combo-test-' + secrets.token_hex(5)
 calls = []
 base = '/v0/management/plugins/cpa-combo-access'
@@ -100,7 +100,7 @@ def run(tmp, mock):
               'api-keys': {'openai-compatibility': [{'name': 'mock-provider', 'base-url': f'http://127.0.0.1:{mock.server_port}/v1',
                             'keys': [{'api-key': 'mock-upstream'}], 'models': [{'name': m, 'alias': m} for m in ('primary','fallback','cut','bad','shared','alternate')]},
                             {'name': 'backup-provider', 'base-url': f'http://127.0.0.1:{mock.server_port}/backup/v1', 'keys': [{'api-key':'mock-backup'}], 'models': [{'name':'shared','alias':'shared'}]}]},
-              'plugins': {'enabled': True, 'dir': config_root + '/plugins', 'configs': {'cpa-combo-access': {'enabled': True, 'state_file': config_root + '/plugins/data/settings.json'}}}}
+              'plugins': {'enabled': True, 'dir': config_root + '/plugins', 'configs': {'cpa-combo-access': {'enabled': True, 'state_file': config_root + '/plugins/data/settings.json', 'reserved_aliases': ['Legacy.Alias']}}}}
     if store_url:
         if store_url != 'official':
             config['plugins']['store-sources'] = [store_url]
@@ -190,7 +190,7 @@ def run(tmp, mock):
             install = f"{store_api}/{plugin_id}/install?source={listing_entry['source_id']}"
             assert request(install, method='POST')[0] in (401, 403)
             status, result = request(install, 'management', method='POST', timeout=90)
-            version = os.environ.get('CPA_TEST_VERSION', '0.1.7')
+            version = os.environ.get('CPA_TEST_VERSION', '0.1.10')
             assert status == 200 and result['id'] == plugin_id and result['status'] == 'installed', (status, result)
             assert result['version'] == version and result['install_type'] == 'github-release', result
             expected = list(plugins.glob(f'{plugin_id}-v{version}.*'))
@@ -260,7 +260,34 @@ def run(tmp, mock):
         assert status == 400 and calls == ['bad'], (status,payload,calls)
         s = save({**s, 'combos': [{**s['combos'][0], 'models': ['primary']}]})
         assert invoke()[0] == 429, invoke()
-        s = save({**s, 'combos': [{**s['combos'][0], 'name': 'renamed-combo', 'models': ['fallback','primary']}]})
+        original = s['combos'][0]
+        alias = 'Opus_Fallback.v2'
+        mixed_case = {**original, 'name': alias, 'models': ['fallback', 'primary']}
+        invalid_names = ['Auto', 'FallBack', 'A' * 81, '.Opus', 'Opus Work', 'Opus/Work', 'Opus:free']
+        if not store_url:
+            invalid_names.append('legacy.ALIAS')
+        for invalid_name in invalid_names:
+            save({**s, 'combos': [{**original, 'name': invalid_name}]}, 422)
+        save({**s, 'combos': [mixed_case, {**mixed_case, 'id': '2'*32, 'name': alias.lower()}]}, 422)
+        for conflicting_name in (alias, alias.lower()):
+            bad_grants = {**s['keys'], scope(keys['other']): {'combos': [], 'direct_models': [conflicting_name]}}
+            save({**s, 'combos': [mixed_case], 'keys': bad_grants}, 422)
+        save({**s, 'combos': [mixed_case, {'id': '2'*32, 'name': 'upper', 'enabled': True, 'models': [alias]}]}, 422)
+        assert catalog('allowed') == {'work-combo'}
+        s = save({**s, 'combos': [mixed_case]})
+        assert s['combos'][0]['name'] == alias and catalog('allowed') == {alias}
+        assert alias not in catalog('default') and alias.lower() not in catalog('default')
+        for response in (False, True):
+            for stream in (False, True):
+                calls.clear()
+                status, body = invoke(alias, stream=stream, response=response)
+                assert status == 200 and calls == ['fallback'] and 'mock output' in str(body), (status, body, calls)
+            calls.clear()
+            assert invoke(alias, 'other', response=response)[0] == 403
+            assert invoke(alias.lower(), 'allowed', response=response)[0] == 403
+            assert invoke(alias.lower(), 'default', response=response)[0] == 403 and not calls
+        print('Mixed-case, dotted and underscored names, exact spelling and collision checks passed.', flush=True)
+        s = save({**s, 'combos': [{**mixed_case, 'name': 'renamed-combo'}]})
         calls.clear()
         assert catalog('allowed') == {'renamed-combo'} and invoke('renamed-combo')[0] == 200 and calls == ['fallback']
         s = save({**s, 'combos': [{**s['combos'][0], 'enabled': False}]})

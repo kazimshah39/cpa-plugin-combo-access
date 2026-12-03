@@ -28,7 +28,8 @@
         <p id="empty-combo" class="muted">Select a combo or create one to get started.</p>
         <form id="combo-editor" hidden>
           <div class="bar"><h2 id="combo-title">New combo</h2><label class="check"><input id="enabled" type="checkbox"> Enabled</label></div>
-          <label for="name">Combo name</label><input id="name" required maxlength="80" pattern="[a-z0-9][a-z0-9\-]*" placeholder="standard-cost-daily-work" spellcheck="false">
+          <label for="name">Combo name</label><input id="name" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" placeholder="Opus" aria-describedby="name-help" spellcheck="false">
+<p id="name-help" class="muted small">Start with a letter or number. Use up to 80 letters (A–Z or a–z), numbers, hyphens, underscores, or dots. Use the exact name in API requests.</p>
           <h3>Fallback order</h3><p class="muted small">Drag the handles to reorder models and combos. A child combo tries its models in its own order before the next entry.</p>
           <p id="reorder-help" class="visually-hidden">Press Space or Enter to pick up a model, use the arrow keys to move it, and press Space or Enter to drop it. Press Escape to cancel.</p>
           <div class="model-field">

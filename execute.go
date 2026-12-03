@@ -41,7 +41,7 @@ func (a *application) execute(raw []byte, stream bool) (any, error) {
 	if s == nil || !s.allows(scope, model) {
 		return nil, rpcFailure(403, "model_access_denied", "This API key cannot call this combo.")
 	}
-	c, found := s.byName[model]
+	c, found := s.byName[strings.ToLower(model)]
 	if !found || !c.Enabled {
 		return nil, rpcFailure(403, "model_access_denied", "This API key cannot call this combo.")
 	}
