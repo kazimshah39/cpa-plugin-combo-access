@@ -107,11 +107,17 @@ def run(tmp, mock):
         config['plugins']['configs'] = {}
     (tmp / 'config.yaml').write_text(json.dumps(config))
 
-    def request(path, key=None, data=None, method=None, headers=None, timeout=12):
+    def request(path, key=None, data=None, method=None, headers=None, timeout=12, wait_for_continue=False):
         headers = {'Content-Type': 'application/json', **(headers or {})}
         if key:
             headers['Authorization'] = 'Bearer ' + keys[key]
-        req = urllib.request.Request(origin + path, headers=headers, data=json.dumps(data).encode() if data is not None else None, method=method)
+        body = json.dumps(data).encode() if data is not None else None
+        if wait_for_continue:
+            # CPA rejects bad credentials without reading the body. Offer the body but
+            # don't send it before authorization, so TCP close can't mask the 401.
+            headers.update({'Expect': '100-continue', 'Content-Length': str(len(body))})
+            body = b''
+        req = urllib.request.Request(origin + path, headers=headers, data=body, method=method)
         try:
             resp = urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
@@ -164,7 +170,8 @@ def run(tmp, mock):
             data['input'] = 'hello'
         else:
             data['messages'] = [{'role': 'user', 'content': 'hello'}]
-        return request('/v1/responses' if response else '/v1/chat/completions', key, data, headers=headers)
+        return request('/v1/responses' if response else '/v1/chat/completions', key, data,
+                       headers=headers, wait_for_continue=key in (None, 'invalid'))
 
     def save(settings, status=200):
         got, body = request(base + '/settings', 'management', settings, 'PUT')
