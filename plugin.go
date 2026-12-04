@@ -19,7 +19,7 @@ import (
 )
 
 const pluginID = "cpa-combo-access"
-const version = "0.1.10"
+const version = "0.1.13"
 const managementBase = "/v0/management/plugins/" + pluginID
 const resourceBase = "/v0/resource/plugins/" + pluginID
 const openAI = "openai"
@@ -146,7 +146,7 @@ func (a *application) configure(raw []byte) error {
 func registration() any {
 	return map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
-		"metadata":       pluginapi.Metadata{Name: "CPA Combo Access", Version: version, Author: "CPA Combo Access contributors", GitHubRepository: "https://github.com/kazimshah39/cpa-plugin-combo-access", ConfigFields: []pluginapi.ConfigField{{Name: "state_file", Type: "string", Description: "Path to the persistent Combo Access settings file."}, {Name: "reserved_aliases", Type: "array", Description: "Model names managed by other plugins; Combo Access cannot take them over."}}},
+		"metadata":       pluginapi.Metadata{Name: "Combo Access", Version: version, Author: "CPA Combo Access contributors", GitHubRepository: "https://github.com/kazimshah39/cpa-plugin-combo-access", ConfigFields: []pluginapi.ConfigField{{Name: "state_file", Type: "string", Description: "Path to the persistent Combo Access settings file."}, {Name: "reserved_aliases", Type: "array", Description: "Model names managed by other plugins; Combo Access cannot take them over."}}},
 		"capabilities":   map[string]any{"model_registrar": true, "model_router": true, "executor": true, "executor_model_scope": "static", "executor_input_formats": formats, "executor_output_formats": formats, "request_interceptor": true, "request_interceptor_omit_body_before": true, "request_interceptor_omit_body_after": true, "response_interceptor": true, "management_api": true},
 	}
 }

@@ -11,6 +11,141 @@ const panelBase = plainHTTP.origin + '/';
 const label = 'Work laptop';
 const fingerprint = createHash('sha256').update(JSON.stringify(['api-key-name', panelBase, clientKey])).digest('hex');
 
+async function verifyManagementCenterTheme(browser) {
+  const page = await browser.newPage({ colorScheme: 'dark' });
+  try {
+    await page.route('**/fixture-management-center', route => route.fulfill({ contentType: 'text/html', body: `
+      <style>
+        :root { --bg-secondary: #efeadf; --bg-primary: #fbfaf6; --text-primary: #16161a;
+          --primary-color: #15507f; --primary-solid: #0e3f66; --primary-contrast: white }
+        [data-theme=white] { --bg-secondary: #fff }
+        [data-theme=dark] { --bg-secondary: #151412; --bg-primary: #16171b; --text-primary: #eeeef2;
+          --primary-color: #5fa8de; --primary-solid: #246ea4 }
+      </style>
+      <iframe src="/v0/resource/plugins/cpa-combo-access/settings"></iframe>` }));
+    await page.goto(origin + '/fixture-management-center');
+    const frame = page.frames()[1];
+    assert.match(frame?.url() || '', /\/v0\/resource\/plugins\/cpa-combo-access\/settings$/);
+    async function check(mode, canvas, card, button) {
+      const colors = () => [
+        getComputedStyle(document.documentElement).colorScheme,
+        getComputedStyle(document.body).backgroundColor,
+        getComputedStyle(document.querySelector('#connect')).backgroundColor,
+        getComputedStyle(document.querySelector('#login button')).backgroundColor,
+      ];
+      await frame.locator('#login button').waitFor({ state: 'attached', timeout: 5000 });
+      assert.deepEqual(await frame.evaluate(colors), [mode, canvas, card, button]);
+    }
+    await check('light', 'rgb(239, 234, 223)', 'rgb(251, 250, 246)', 'rgb(14, 63, 102)');
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'white'; });
+    await check('light', 'rgb(255, 255, 255)', 'rgb(251, 250, 246)', 'rgb(14, 63, 102)');
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    await check('dark', 'rgb(21, 20, 18)', 'rgb(22, 23, 27)', 'rgb(36, 110, 164)');
+    await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+    await check('light', 'rgb(239, 234, 223)', 'rgb(251, 250, 246)', 'rgb(14, 63, 102)');
+    console.log('Chromium: Management Center light, white, and dark palettes follow the parent without reloading.');
+  } finally { await page.close(); }
+}
+
+async function verifyOhMyCPALabels(browser) {
+  const context = await browser.newContext({ colorScheme: 'light' });
+  try {
+    const page = await context.newPage();
+    const nativePath = '/v0/resource/plugins/cpa-combo-access/settings';
+    const base = '/test/omc/api/v1';
+    const hostedPath = base + '/plugin-host' + nativePath;
+    const otherKey = 'fixture-other-key-with-same-suffix-' + keySuffix;
+    const otherScope = createHash('sha256').update('cli-proxy-api:caller-scope:v1\0' + otherKey).digest('hex');
+    let rows = [{ key: otherKey, length: otherKey.length, alias: 'Other client' },
+                { key: clientKey, length: clientKey.length, alias: 'Oh My CPA label' }];
+    let signedIn = true;
+    const hostedManagement = '**' + base + '/plugin-host/v0/management/**';
+    await page.route(hostedManagement, route => {
+      const request = route.request();
+      assert.equal(request.headers().authorization, undefined);
+      if (!signedIn) return route.fulfill({ status: 401, json: { error: 'authentication required' } });
+      return route.continue({
+        url: origin + request.url().split(base + '/plugin-host')[1],
+        headers: { ...request.headers(), authorization: `Bearer ${management}` },
+      });
+    });
+    await page.route('**' + base + '/plugin-host/v0/resource/**', route => route.continue({
+      url: origin + route.request().url().split(base + '/plugin-host')[1],
+    }));
+    // Emulate the URL adaptation in Oh My CPA's hosted script responses.
+    await page.route('**' + base + '/plugin-host' + nativePath.replace('/settings', '/app.js'), async route => {
+      const asset = await route.fetch({ url: origin + nativePath.replace('/settings', '/app.js') });
+      const source = (await asset.text()).replaceAll('/v0/management/', base + '/plugin-host/v0/management/');
+      await route.fulfill({ response: asset, body: source });
+    });
+    await page.route('**' + base + '/management/api-keys?include_keys=true', route => {
+      assert.equal(route.request().headers().authorization, undefined);
+      return route.fulfill({ json: { keys: rows } });
+    });
+    await page.route('**/fixture-oh-my-cpa', route => route.fulfill({ contentType: 'text/html', body: `
+      <!doctype html><html data-theme-mode="dark" style="--bg:#131927;--surface:#222839;--fg:#e9eef4;--primary:#d8e7ff;--primary-on:#151922">
+      <iframe src="/fixture-plugin-shell"></iframe>` }));
+    await page.route('**/fixture-plugin-shell', route => route.fulfill({ contentType: 'text/html', body: `
+      <!doctype html><html data-theme="dark"><iframe src="${hostedPath}"></iframe>` }));
+    await page.goto(origin + '/fixture-oh-my-cpa');
+    const frame = page.frames().find(frame => frame.url() === origin + hostedPath);
+    assert.ok(frame, `Expected hosted iframe, got ${page.frames().map(frame => frame.url()).join(', ')}`);
+    async function checkTheme(mode, canvas, button) {
+      await frame.waitForFunction(({ mode, canvas, button }) =>
+        getComputedStyle(document.documentElement).colorScheme === mode &&
+        getComputedStyle(document.body).backgroundColor === canvas &&
+        getComputedStyle(document.querySelector('#add-combo')).backgroundColor === button, { mode, canvas, button });
+    }
+    await checkTheme('dark', 'rgb(19, 25, 39)', 'rgb(216, 231, 255)');
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      root.style.setProperty('--bg', '#242030');
+      root.style.setProperty('--primary', '#edd8ff');
+    });
+    await checkTheme('dark', 'rgb(36, 32, 48)', 'rgb(237, 216, 255)');
+    await page.evaluate(() => {
+      document.documentElement.dataset.themeMode = 'light';
+      document.documentElement.style.setProperty('--bg', '#f9f4fc');
+    });
+    await checkTheme('light', 'rgb(249, 244, 252)', 'rgb(237, 216, 255)');
+    // Continue the session/label checks on the hosted resource itself.
+    await page.goto(origin + hostedPath);
+    await page.getByRole('button', { name: 'Key Access', exact: true }).click();
+    assert.equal(await page.getByLabel('Management key').isVisible(), false);
+    const select = page.getByLabel('API key', { exact: true });
+    const named = name => select.locator('option').filter({ hasText: name });
+    assert.equal(await named('Oh My CPA label').getAttribute('value'), expectedScope);
+    assert.equal(await named('Other client').getAttribute('value'), otherScope);
+    assert.equal(await named('Other client').textContent(), 'Other client · ••••' + keySuffix);
+    assert.ok(!(await page.locator('body').textContent()).includes(clientKey));
+    assert.ok(!(await page.locator('body').textContent()).includes(otherKey));
+    await select.selectOption(expectedScope);
+    assert.equal(await page.getByLabel('renamed-combo', { exact: true }).isChecked(), true);
+    rows[1].alias = 'Renamed in Oh My CPA';
+    rows.reverse();
+    await page.getByRole('button', { name: 'Reload', exact: true }).click();
+    await named('Renamed in Oh My CPA').waitFor({ state: 'attached' });
+    assert.equal(await select.inputValue(), expectedScope);
+    assert.equal(await page.getByLabel('renamed-combo', { exact: true }).isChecked(), true);
+    rows = [{ key: '••••••••', length: clientKey.length, alias: 'Masked result' }];
+    await page.getByRole('button', { name: 'Reload', exact: true }).click();
+    await named('Key 1').waitFor({ state: 'attached' });
+    assert.equal(await select.inputValue(), expectedScope);
+    assert.equal(await named('Masked result').count(), 0);
+    await page.reload();
+    await page.getByRole('button', { name: 'Key Access', exact: true }).click();
+    assert.equal(await page.getByLabel('Management key').isVisible(), false);
+    signedIn = false;
+    await page.getByRole('button', { name: 'Reload', exact: true }).click();
+    await page.getByText('Sign in to Oh My CPA again, then reopen Combo Access.', { exact: true }).waitFor();
+    assert.equal(await page.getByLabel('Management key').isVisible(), false);
+    assert.equal(await select.isVisible(), false);
+    console.log('Chromium: Oh My CPA nested iframe tracks light/dark and palette changes; session reuse, expiry, and key labels passed.');
+  } finally {
+    await context.close();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH,
     args: ['--host-resolver-rules=MAP cpa-integration.test 127.0.0.1', '--no-proxy-server'] });
@@ -21,6 +156,11 @@ const fingerprint = createHash('sha256').update(JSON.stringify(['api-key-name', 
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(plainHTTP.origin + '/v0/resource/plugins/cpa-combo-access/settings');
     assert.deepEqual(await page.evaluate(() => [window.isSecureContext, typeof crypto.subtle]), [false, 'undefined']);
+    const backdrop = () => page.locator('body').evaluate(body => getComputedStyle(body).backgroundColor);
+    await page.emulateMedia({ colorScheme: 'light' });
+    assert.equal(await backdrop(), 'rgb(246, 247, 248)');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    assert.equal(await backdrop(), 'rgb(19, 26, 23)');
     const storage = await page.evaluate(({ panelBase, fingerprint, label, management }) => {
       const salt = new TextEncoder().encode(`cli-proxy-api-webui::secure-storage|${location.host}`);
       const store = (key, value) => {
@@ -167,5 +307,7 @@ const fingerprint = createHash('sha256').update(JSON.stringify(['api-key-name', 
     assert.equal(await page.evaluate(() => localStorage.getItem('isLoggedIn')), null);
     assert.deepEqual(errors, []);
     console.log('Chromium (plain HTTP): saved-session sign-in, logout, manual fallback, provider-aware selection, drag reorder (mouse/touch), keyboard cancellation, and combo/key editing passed.');
+    await verifyManagementCenterTheme(browser);
+    await verifyOhMyCPALabels(browser);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

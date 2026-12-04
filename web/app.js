@@ -1,10 +1,74 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const apiBase = '/v0/management/plugins/cpa-combo-access';
+const hostedPageSuffix = '/api/v1/plugin-host/v0/resource/plugins/cpa-combo-access/settings';
+const pageURL = new URL(location.href); // Oh My CPA rewrites direct location.pathname access.
+const ohMyCPA = pageURL.pathname.endsWith(hostedPageSuffix);
 let token = '', usingPanelSession = false, state, keys = [], modelsByID = new Map(), modelOptions = [], draft = null, keyDraft = null, busy = false;
 let matches = [], activeOption = -1;
 let pointerDrag = null, keyboardDrag = null, renderingCandidates = false;
 const maxCandidates = 20;
+
+const themeTokens = {
+  // Management Center and Oh My CPA expose different CSS variables on their roots.
+  canvas: ['bg-secondary', 'bg'], panel: ['bg-primary', 'surface'], popup: ['floating-surface', 'elevated'],
+  ink: ['text-primary', 'fg'], muted: ['text-secondary', 'muted'], stroke: ['border-color', 'border'],
+  accent: ['primary-color', 'accent'], active: ['primary-10', 'selected-inset'], hover: ['bg-hover', 'hover'],
+  primary: ['primary-solid', 'primary'], 'primary-hover': ['primary-solid-hover', 'primary-hover'],
+  'primary-ink': ['primary-contrast', 'primary-on'], danger: ['danger-color', 'danger'],
+};
+
+function followDashboardTheme() {
+  const hosts = [];
+  // Oh My CPA nests the plugin inside a same-origin shell that relays light/dark
+  // but doesn't carry the console's palette. Read the closest themed ancestor.
+  try {
+    for (let frame = window; frame !== frame.parent;) {
+      frame = frame.parent;
+      hosts.push({ frame, root: frame.document.documentElement });
+    }
+  } catch { /* Cross-origin parents cannot supply theme tokens. */ }
+  if (!hosts.length) return; // A standalone page follows the browser's color scheme.
+
+  const local = document.documentElement;
+  function sync() {
+    let mode, palette, column;
+    for (const { frame, root } of hosts) {
+      const style = frame.getComputedStyle(root);
+      const theme = root.dataset.themeMode || root.dataset.theme;
+      const dashboardMode = theme === 'dark' ? 'dark' : ['light', 'white'].includes(theme) ? 'light' : undefined;
+      if (style.getPropertyValue('--bg-primary').trim() && style.getPropertyValue('--text-primary').trim()) {
+        // Management Center removes data-theme for its default light palette.
+        mode = dashboardMode || 'light'; palette = style; column = 0; break;
+      }
+      if (style.getPropertyValue('--surface').trim() && style.getPropertyValue('--fg').trim()) {
+        mode = dashboardMode || mode; palette = style; column = 1; break;
+      }
+      mode ||= dashboardMode;
+    }
+    if (mode) local.dataset.theme = mode;
+    else delete local.dataset.theme;
+    for (const [name, sources] of Object.entries(themeTokens)) {
+      const value = palette?.getPropertyValue(`--${sources[column]}`).trim();
+      if (value && CSS.supports('color', value)) local.style.setProperty(`--${name}`, value);
+      else local.style.removeProperty(`--${name}`);
+    }
+  }
+
+  const observer = new MutationObserver(sync);
+  function observe() {
+    for (const { root } of hosts) {
+      observer.observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-theme-mode', 'style'] });
+    }
+    sync();
+  }
+  // Observations attach to parent documents, so detach when this iframe goes away.
+  window.addEventListener('pagehide', () => observer.disconnect());
+  window.addEventListener('pageshow', event => { if (event.persisted) observe(); });
+  observe();
+}
+
+followDashboardTheme();
 
 function show(message, error = false) {
   $('message').hidden = !message;
@@ -14,7 +78,7 @@ function show(message, error = false) {
 
 function disconnect() {
   token = ''; usingPanelSession = false;
-  $('workspace').hidden = true; $('connect').hidden = false;
+  $('workspace').hidden = true; $('connect').hidden = ohMyCPA;
 }
 
 async function api(path, body) {
@@ -24,11 +88,12 @@ async function api(path, body) {
     throw new Error('Your Management Center session ended. Sign in again to continue.');
   }
   const response = await fetch(path, { method: body ? 'PUT' : 'GET', cache: 'no-store', credentials: 'same-origin',
-    headers: { Authorization: `Bearer ${credential}`, ...(body && { 'Content-Type': 'application/json' }) },
+    // The Oh My CPA host uses its dashboard session and sends its own CPA key.
+    headers: { ...(!ohMyCPA && { Authorization: `Bearer ${credential}` }), ...(body && { 'Content-Type': 'application/json' }) },
     body: body ? JSON.stringify(body) : undefined });
   if (token !== credential || response.status === 401 || response.status === 403) {
     disconnect();
-    throw new Error('Management access was rejected. Connect again to continue.');
+    throw new Error(ohMyCPA ? 'Sign in to Oh My CPA again, then reopen Combo Access.' : 'Management access was rejected. Connect again to continue.');
   }
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
@@ -155,22 +220,52 @@ function panelKeyNameStores() {
   });
 }
 
-async function readKeys() {
+function clientKeyScope(key) { return sha256Hex('cli-proxy-api:caller-scope:v1\0' + key); }
+
+function keyLabel(name, key, index) {
+  const mask = key.length > 8 ? ' · ••••' + key.slice(-4) : '';
+  return `${name || `Key ${index + 1}`}${mask}`;
+}
+
+async function readOhMyCPAKeys() {
+  if (!ohMyCPA) return null;
+  const url = new URL(pageURL);
+  url.pathname = url.pathname.slice(0, -hostedPageSuffix.length) + '/api/v1/management/api-keys';
+  url.search = '?include_keys=true';
+  url.hash = '';
+  try {
+    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return null;
+    const { keys: rows } = await response.json();
+    if (!Array.isArray(rows)) return null;
+    const encoder = new TextEncoder();
+    try {
+      // The host can return masks instead of full keys. Never hash those as identities.
+      if (!rows.every(row => typeof row?.key === 'string' && row.key && row.key === row.key.trim() &&
+        !row.key.includes('••••••••') && encoder.encode(row.key).length === row.length)) return null;
+      return await Promise.all(rows.map(async ({key, alias}, i) => {
+        const name = typeof alias === 'string' ? alias.trim() : '';
+        return { scope: await clientKeyScope(key), label: keyLabel(name, key, i) };
+      }));
+    } finally { rows.fill(null); }
+  } catch { return null; }
+}
+
+async function readCPAKeys(includeNames = true) {
   const result = await api('/v0/management/api-keys');
   const raw = result['api-keys'] || [];
-  const stores = panelKeyNameStores();
+  const stores = includeNames ? panelKeyNameStores() : [];
   try {
     return await Promise.all(raw.map(async (value, i) => {
       const key = value.trim();
-      const scope = await sha256Hex('cli-proxy-api:caller-scope:v1\0' + key);
+      const scope = await clientKeyScope(key);
       let name = '';
       for (const { base, names } of stores) {
         const fingerprint = await sha256Hex(JSON.stringify(['api-key-name', base, key]));
         const saved = names[fingerprint];
         if (typeof saved === 'string' && saved.trim()) { name = saved.trim(); break; }
       }
-      const mask = key.length > 8 ? ' · ••••' + key.slice(-4) : '';
-      return { scope, label: `${name || `Key ${i + 1}`}${mask}` };
+      return { scope, label: keyLabel(name, key, i) };
     }));
   } finally { raw.fill(''); }
 }
@@ -187,7 +282,9 @@ async function action(fn) {
 async function load() {
   const selected = $('key').value;
   const credential = token;
-  const [settings, keyList, catalog] = await Promise.all([api(apiBase + '/settings'), readKeys(), api(apiBase + '/models')]);
+  const [settings, keyList, catalog] = await Promise.all([
+    api(apiBase + '/settings'), readOhMyCPAKeys().then(keys => keys ?? readCPAKeys()), api(apiBase + '/models'),
+  ]);
   if (token !== credential) return;
   state = settings; keys = keyList;
   modelsByID = new Map();
@@ -600,7 +697,7 @@ $('do-delete').addEventListener('click', () => action(async () => {
 $('key').addEventListener('change', selectKey);
 $('filter').addEventListener('input', renderDirect);
 $('save-grants').addEventListener('click', () => action(async () => {
-  const available = await readKeys();
+  const available = await readCPAKeys(false);
   if (!available.some(k => k.scope === keyDraft.scope)) throw new Error('This key no longer exists. Reload the page.');
   await save({ ...state, keys: { ...state.keys, [keyDraft.scope]: { combos: [...keyDraft.combos], direct_models: sorted(keyDraft.models) } } });
   selectKey(); show('Key access saved.');
@@ -612,9 +709,9 @@ $('do-reset').addEventListener('click', () => action(async () => {
   await save({ ...state, keys: copy }); selectKey(); show('Saved rules removed.');
 }));
 
-token = panelSessionKey();
-if (token) {
-  usingPanelSession = true;
+if (!ohMyCPA) token = panelSessionKey();
+if (ohMyCPA || token) {
+  usingPanelSession = !ohMyCPA;
   $('connect').hidden = true;
   action(async () => {
     try { await load(); } finally { if ($('workspace').hidden) disconnect(); }

@@ -18,7 +18,7 @@ import urllib.error
 
 root = pathlib.Path(__file__).resolve().parents[1]
 image = os.environ.get('CPA_TEST_IMAGE', 'eceasy/cli-proxy-api@sha256:29717a242f16aa12256b36a2d86f5ac7bbfe2dd002f23ce66eeb27fddbc096c0')
-artifact = pathlib.Path(os.environ.get('CPA_TEST_ARTIFACT', root / 'dist/cpa-combo-access-v0.1.10.so'))
+artifact = pathlib.Path(os.environ.get('CPA_TEST_ARTIFACT', root / 'dist/cpa-combo-access-v0.1.13.so'))
 name = 'cpa-combo-test-' + secrets.token_hex(5)
 calls = []
 base = '/v0/management/plugins/cpa-combo-access'
@@ -197,7 +197,7 @@ def run(tmp, mock):
             install = f"{store_api}/{plugin_id}/install?source={listing_entry['source_id']}"
             assert request(install, method='POST')[0] in (401, 403)
             status, result = request(install, 'management', method='POST', timeout=90)
-            version = os.environ.get('CPA_TEST_VERSION', '0.1.10')
+            version = os.environ.get('CPA_TEST_VERSION', '0.1.13')
             assert status == 200 and result['id'] == plugin_id and result['status'] == 'installed', (status, result)
             assert result['version'] == version and result['install_type'] == 'github-release', result
             expected = list(plugins.glob(f'{plugin_id}-v{version}.*'))
@@ -218,7 +218,11 @@ def run(tmp, mock):
             start()
         assert request(base + '/settings')[0] in (401,403)
         assert request('/v1/models')[0] == 401
-        assert b'CPA Combo Access' in request(resource + '/settings')[1]
+        assert b'<title>Combo Access</title>' in request(resource + '/settings')[1]
+        entries = request('/v8/management/plugins', 'management')[1]['plugins']
+        registered = next(p for p in entries if p['id'] == 'cpa-combo-access')
+        assert registered['metadata']['name'] == 'Combo Access'
+        assert any(menu['menu'] == 'Combo Access' for menu in registered['menus'])
         assert b'function selectCombo' in request(resource + '/app.js')[1]
         assert b'.grants' in request(resource + '/style.css')[1]
         catalog_options = request(base + '/models', 'management')[1]['models']

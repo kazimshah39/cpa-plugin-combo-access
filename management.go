@@ -30,7 +30,7 @@ func managementRegistration() pluginapi.ManagementRegistrationResponse {
 			{Method: "GET", Path: managementBase + "/models"},
 		},
 		Resources: []pluginapi.ResourceRoute{
-			{Path: "/settings", Menu: "CPA Combo Access", Description: "Manage model combos and API key access."},
+			{Path: "/settings", Menu: "Combo Access", Description: "Manage model combos and API key access."},
 			{Path: "/app.js"}, {Path: "/style.css"},
 		},
 	}

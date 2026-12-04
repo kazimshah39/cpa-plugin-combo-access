@@ -43,7 +43,11 @@ plugins:
 
 If running alongside another combo router, list its active aliases under `reserved_aliases` to prevent collisions. Remove a name from that list when it is no longer in use. Only combos created in this plugin appear in its Combos and Key Access tabs.
 
-Open **Management Center → Plugins → CPA Combo Access**, or `/v0/resource/plugins/cpa-combo-access/settings` on the CPA host. The plugin connects automatically if you signed in to Management Center on the same address with **Remember password** enabled. Otherwise, enter your management key in the plugin. The page derives key IDs locally and works over HTTP, but use HTTPS for remote access when possible so API keys and the management key are encrypted in transit. The page does not persist the management key or show full client keys. The Key Access dropdown shows names saved by Management Center in the same browser on the same CPA address. Unnamed keys are listed by number and a masked suffix; click Reload after renaming a key.
+Open **Management Center → Plugins → Combo Access**, or `/v0/resource/plugins/cpa-combo-access/settings` on the CPA host. The plugin connects automatically if you signed in to Management Center on the same address with **Remember password** enabled. Otherwise, enter your management key in the plugin. The page derives key IDs locally and works over HTTP, but use HTTPS for remote access when possible so API keys and the management key are encrypted in transit. The page does not persist the management key or show full client keys. The Key Access dropdown shows names saved by Management Center in the same browser on the same CPA address. Unnamed keys are listed by number and a masked suffix; click Reload after renaming a key.
+
+Combo Access follows your dashboard’s colors live in both Management Center and Oh My CPA, including custom Oh My CPA palettes. When opened on its own, it follows your browser’s light or dark setting.
+
+**Oh My CPA:** Open **Combo Access** in the Oh My CPA sidebar. It uses your existing Oh My CPA login, so you do not need to enter the management key again. Key Access uses names saved in Oh My CPA. Click **Reload** after renaming a key there. The plugin uses Oh My CPA’s authenticated key list with `include_keys=true` to match names to exact keys. It renders only the name and masked suffix; names and raw keys are not written to plugin settings. If the lookup is unavailable, the plugin uses the normal CPA key list.
 
 ## Release verification
 
@@ -51,7 +55,7 @@ Open **Management Center → Plugins → CPA Combo Access**, or `/v0/resource/pl
 
 ## Supported routes and behavior
 
-Version 0.1.10 verifies `POST /v1/chat/completions`, `POST /v1/responses` (with and without streaming), and OpenAI `GET /v1/models`. Do not rely on the plugin to protect unverified CPA endpoints, such as WebSocket Responses, Codex Live, or other protocols.
+Version 0.1.13 verifies `POST /v1/chat/completions`, `POST /v1/responses` (with and without streaming), and OpenAI `GET /v1/models`. Do not rely on the plugin to protect unverified CPA endpoints, such as WebSocket Responses, Codex Live, or other protocols.
 
 Each configured model is tried at most once by the plugin, in order, on 429, 500, 502, 503, or 504. CPA may still retry a candidate's credentials. The plugin does not switch after sending output and does not switch after a client error like 400. Billing, quotas, smart routing, and key management are not included. Other plugins' rules still apply.
 
