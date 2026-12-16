@@ -61,10 +61,11 @@ type grants struct {
 }
 
 type settings struct {
-	Version  int               `json:"version"`
-	Revision uint64            `json:"revision"`
-	Combos   []combo           `json:"combos"`
-	Keys     map[string]grants `json:"keys"`
+	Version  int                   `json:"version"`
+	Revision uint64                `json:"revision"`
+	Combos   []combo               `json:"combos"`
+	Keys     map[string]grants     `json:"keys"`
+	Limits   map[string]tokenLimit `json:"limits,omitempty"`
 }
 
 type compiledGrants struct{ combos, models map[string]bool }
@@ -81,12 +82,17 @@ func emptySettings() settings {
 	return settings{Version: settingsVersion, Combos: []combo{}, Keys: map[string]grants{}}
 }
 
-func compileSettings(s settings, registered map[string]bool) (*snapshot, error) {
+func compileSettings(s settings) (*snapshot, error) {
 	if s.Version != settingsVersion {
 		return nil, fmt.Errorf("settings version must be %d", settingsVersion)
 	}
-	if len(s.Combos) > 250 || len(s.Keys) > 2500 {
+	if len(s.Combos) > 250 || len(s.Keys) > 2500 || len(s.Limits) > 2500 {
 		return nil, errors.New("too many combos or key policies")
+	}
+	for scope, limit := range s.Limits {
+		if !scopePattern.MatchString(scope) || !limit.valid() {
+			return nil, errors.New("invalid token limit: choose a positive whole number and a daily, weekly, monthly or never reset")
+		}
 	}
 	if s.Combos == nil {
 		s.Combos = []combo{}
@@ -107,8 +113,8 @@ func compileSettings(s settings, registered map[string]bool) (*snapshot, error) 
 		if _, exists := byID[c.ID]; exists || !idPattern.MatchString(c.ID) {
 			return nil, fmt.Errorf("combo %q has a missing or duplicate ID", c.Name)
 		}
-		if _, exists := result.byName[nameKey]; exists || registered[nameKey] {
-			return nil, fmt.Errorf("model name %q is already in use", c.Name)
+		if other, exists := result.byName[nameKey]; exists {
+			return nil, fmt.Errorf("A Combo Access combo named %q already exists", other.Name)
 		}
 		if len(c.Models) > 20 || (c.Enabled && len(c.Models) == 0) {
 			return nil, fmt.Errorf("combo %q must have 1 to 20 entries when enabled", c.Name)
@@ -271,7 +277,7 @@ func (s *snapshot) allows(scope, model string) bool {
 		return model == c.Name && c.Enabled && s.keys[scope].combos[c.ID]
 	}
 	if !scopePattern.MatchString(scope) {
-		return len(s.keys) == 0
+		return len(s.keys) == 0 && len(s.settings.Limits) == 0
 	}
 	g, found := s.keys[scope]
 	return !found || g.models[model]
@@ -307,7 +313,7 @@ func loadSettings(path string) (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return compileSettings(s, nil)
+	return compileSettings(s)
 }
 
 func persistSettings(path string, s settings) error {

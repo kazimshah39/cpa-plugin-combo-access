@@ -49,7 +49,7 @@ def main():
                 n and not n.startswith('/') and not {'', '.', '..'}.intersection(n.split('/')) and '\\' not in n and ':' not in n for n in names
             ), f'Unsafe ZIP paths in {name}'
             assert [n for n in names if pathlib.PurePosixPath(n).suffix in ('.so', '.dll', '.dylib')] == [library], name
-            assert {'LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/CLIProxyAPI-LICENSE', 'licenses/yaml.v3-NOTICE'} <= set(names), name
+            assert {'LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/CLIProxyAPI-LICENSE', 'licenses/go-sqlite3-LICENSE', 'licenses/yaml.v3-NOTICE'} <= set(names), name
             assert package.testzip() is None, name
             with package.open(library) as file:
                 verify_library(file, os_name, arch)

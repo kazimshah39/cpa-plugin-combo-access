@@ -19,7 +19,7 @@ import (
 )
 
 const pluginID = "cpa-combo-access"
-const version = "0.1.13"
+const version = "0.2.3"
 const managementBase = "/v0/management/plugins/" + pluginID
 const resourceBase = "/v0/resource/plugins/" + pluginID
 const openAI = "openai"
@@ -47,6 +47,7 @@ type application struct {
 	path     string
 	reserved map[string]bool
 	state    atomic.Pointer[snapshot]
+	usage    tokenStore
 	streamMu sync.Mutex
 	draining bool
 	streams  sync.WaitGroup
@@ -57,6 +58,7 @@ func (a *application) drain() {
 	a.draining = true
 	a.streamMu.Unlock()
 	a.streams.Wait()
+	a.usage.close()
 }
 
 func (a *application) configure(raw []byte) error {
@@ -103,7 +105,7 @@ func (a *application) configure(raw []byte) error {
 						return fmt.Errorf("reserved alias %q conflicts with Combo Access settings", name)
 					}
 				}
-				a.state.Store(loaded)
+				a.activate(loaded)
 				current = loaded
 			}
 		}
@@ -120,7 +122,7 @@ func (a *application) configure(raw []byte) error {
 	}
 	s, err := loadSettings(path)
 	if errors.Is(err, os.ErrNotExist) {
-		s, err = compileSettings(emptySettings(), nil)
+		s, err = compileSettings(emptySettings())
 		if err == nil {
 			err = persistSettings(path, s.settings)
 		}
@@ -139,15 +141,24 @@ func (a *application) configure(raw []byte) error {
 	}
 	a.path = path
 	a.reserved = reserved
-	a.state.Store(s)
+	a.activate(s)
 	return nil
+}
+
+// A broken usage file must not unload the access interceptor. Only keys with
+// an allowance fail closed while their totals cannot be verified.
+func (a *application) activate(s *snapshot) {
+	if len(s.settings.Limits) != 0 {
+		_ = a.usage.open(a.path, false)
+	}
+	a.state.Store(s)
 }
 
 func registration() any {
 	return map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
 		"metadata":       pluginapi.Metadata{Name: "Combo Access", Version: version, Author: "CPA Combo Access contributors", GitHubRepository: "https://github.com/kazimshah39/cpa-plugin-combo-access", ConfigFields: []pluginapi.ConfigField{{Name: "state_file", Type: "string", Description: "Path to the persistent Combo Access settings file."}, {Name: "reserved_aliases", Type: "array", Description: "Model names managed by other plugins; Combo Access cannot take them over."}}},
-		"capabilities":   map[string]any{"model_registrar": true, "model_router": true, "executor": true, "executor_model_scope": "static", "executor_input_formats": formats, "executor_output_formats": formats, "request_interceptor": true, "request_interceptor_omit_body_before": true, "request_interceptor_omit_body_after": true, "response_interceptor": true, "management_api": true},
+		"capabilities":   map[string]any{"model_registrar": true, "model_router": true, "executor": true, "executor_model_scope": "static", "executor_input_formats": formats, "executor_output_formats": formats, "request_interceptor": true, "request_interceptor_omit_body_before": true, "request_interceptor_omit_body_after": true, "response_interceptor": true, "management_api": true, "usage_plugin": true},
 	}
 }
 
@@ -193,7 +204,9 @@ func (a *application) handle(method string, raw []byte) (any, error) {
 	case pluginabi.MethodExecutorCountTokens, pluginabi.MethodExecutorHTTPRequest:
 		return nil, rpcFailure(400, "unsupported", "combo access does not support this execution endpoint")
 	case pluginabi.MethodRequestInterceptBefore, pluginabi.MethodRequestInterceptAfter:
-		return a.intercept(raw)
+		return a.intercept(raw, method == pluginabi.MethodRequestInterceptBefore)
+	case pluginabi.MethodUsageHandle:
+		return struct{}{}, a.recordUsage(raw)
 	case pluginabi.MethodResponseInterceptAfter:
 		return a.catalog(raw)
 	case pluginabi.MethodManagementRegister:
@@ -211,7 +224,7 @@ func metaString(m map[string]any, k string) string {
 }
 func caller(m map[string]any) string { return metaString(m, pluginapi.CallerScopeMetadataKey) }
 
-func (a *application) intercept(raw []byte) (any, error) {
+func (a *application) intercept(raw []byte, before bool) (any, error) {
 	var req pluginapi.RequestInterceptRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
@@ -220,7 +233,11 @@ func (a *application) intercept(raw []byte) (any, error) {
 	if model == "" {
 		model = strings.TrimSpace(req.Model)
 	}
-	if s := a.state.Load(); s != nil && s.allows(caller(req.Metadata), model) {
+	scope := caller(req.Metadata)
+	if s := a.state.Load(); s != nil && s.allows(scope, model) {
+		if limit, limited := s.settings.Limits[scope]; before && limited {
+			return a.checkAllowance(scope, limit), nil
+		}
 		return pluginapi.RequestInterceptResponse{}, nil
 	}
 	body, _ := json.Marshal(map[string]any{"error": map[string]string{"type": "permission_error", "code": "model_access_denied", "message": "This API key cannot call the requested model or combo."}})
@@ -293,8 +310,18 @@ func (a *application) catalog(raw []byte) (any, error) {
 				list = append(list, name)
 			}
 		}
+		// The read-only auth-model callback can also run from a model-list
+		// interceptor, which does not receive a host callback ID.
+		var available modelAvailability
+		if len(list) > 0 {
+			available, _ = a.modelAvailability("")
+		}
 		slices.Sort(list)
 		for _, name := range list {
+			plan := s.plans[s.byName[strings.ToLower(name)].ID]
+			if len(plan) == 0 || (available != nil && !available.hasCandidate(plan)) {
+				continue
+			}
 			row, _ := json.Marshal(map[string]string{"id": name, "object": "model", "owned_by": pluginID})
 			filtered = append(filtered, row)
 		}

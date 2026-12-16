@@ -5,7 +5,7 @@ const hostedPageSuffix = '/api/v1/plugin-host/v0/resource/plugins/cpa-combo-acce
 const pageURL = new URL(location.href); // Oh My CPA rewrites direct location.pathname access.
 const ohMyCPA = pageURL.pathname.endsWith(hostedPageSuffix);
 let token = '', usingPanelSession = false, state, keys = [], modelsByID = new Map(), modelOptions = [], draft = null, keyDraft = null, busy = false;
-let matches = [], activeOption = -1;
+let matches = [], activeOption = -1, backupWarnings = {}, modelNames = new Map();
 let pointerDrag = null, keyboardDrag = null, renderingCandidates = false;
 const maxCandidates = 20;
 
@@ -77,7 +77,10 @@ function show(message, error = false) {
 }
 
 function disconnect() {
-  token = ''; usingPanelSession = false;
+  token = ''; usingPanelSession = false; backupWarnings = {};
+  $('usage-confirm').close(); $('grant-dialog').close();
+  ++usageRequest;
+  renderBackupWarning();
   $('workspace').hidden = true; $('connect').hidden = ohMyCPA;
 }
 
@@ -282,28 +285,43 @@ async function action(fn) {
 async function load() {
   const selected = $('key').value;
   const credential = token;
-  const [settings, keyList, catalog] = await Promise.all([
+  const [settings, keyList, catalog, health] = await Promise.all([
     api(apiBase + '/settings'), readOhMyCPAKeys().then(keys => keys ?? readCPAKeys()), api(apiBase + '/models'),
+    api(apiBase + '/backup-health').catch(() => null),
   ]);
   if (token !== credential) return;
-  state = settings; keys = keyList;
-  modelsByID = new Map();
+  state = settings; keys = keyList; backupWarnings = health?.sign_in_required || {};
+  modelsByID = new Map(); modelNames = new Map();
   for (const target of catalog.models) {
     if (!modelsByID.has(target.model)) modelsByID.set(target.model, []);
     modelsByID.get(target.model).push(target.provider);
+    const name = target.model.toLowerCase();
+    if (!modelNames.has(name)) modelNames.set(name, []);
+    modelNames.get(name).push(target);
   }
   modelOptions = catalog.models.map(target => ({
     target, search: `${target.model} ${target.provider} ${providerLabel(target.provider, target.model)}`.toLowerCase(),
   }));
+  usageByKey = {};
   $('key').replaceChildren(...keys.map(({scope,label}) => new Option(label, scope)));
+  renderKeyUsage();
   if (keys.some(k => k.scope === selected)) $('key').value = selected;
   selectCombo(state.combos.find(c => c.id === draft?.id) || state.combos[0]);
   selectKey();
   $('connect').hidden = true; $('workspace').hidden = false;
 }
-async function save(next) { state = await api(apiBase + '/settings', next); }
+async function save(next) {
+  const previous = state.limits;
+  state = await api(apiBase + '/settings', next);
+  for (const scope of Object.keys(usageByKey)) {
+    if (previous?.[scope]?.period !== state.limits?.[scope]?.period) delete usageByKey[scope];
+  }
+  renderKeyUsage();
+  backupWarnings = (await api(apiBase + '/backup-health').catch(() => null))?.sign_in_required || {};
+}
 
 function selectTab(name) {
+  show('');
   finishPointerDrag(false); keyboardDrag = null;
   if (draft) renderCandidates();
   closeModelPicker();
@@ -311,6 +329,7 @@ function selectTab(name) {
     $(id).hidden = id !== name;
     $('tab-' + id).setAttribute('aria-pressed', String(id === name));
   }
+  if (name === 'access') refreshUsage();
 }
 function selectCombo(combo) {
   finishPointerDrag(false); keyboardDrag = null;
@@ -318,18 +337,86 @@ function selectCombo(combo) {
   draft = combo ? { ...combo, models: [...combo.models] } : null;
   $('combo-editor').hidden = !draft; $('empty-combo').hidden = !!draft;
   $('confirm-delete').hidden = true;
-  $('combo-list').replaceChildren(...state.combos.map(c => {
-    const item = node('li'); const b = button(c.name, () => selectCombo(c));
-    b.append(node('small', `${c.enabled ? 'Enabled' : 'Disabled'} · ${c.models.length} ${c.models.length === 1 ? 'entry' : 'entries'}`));
-    if (c.id === draft?.id) b.setAttribute('aria-current', 'true');
-    item.append(b); return item;
-  }));
+  renderComboList();
+  renderBackupWarning();
   if (!draft) return;
   const exists = state.combos.some(c => c.id === draft.id);
   $('combo-title').textContent = exists ? 'Edit combo' : 'New combo';
   $('delete').hidden = !exists; $('name').value = draft.name; $('enabled').checked = draft.enabled;
-  $('model').value = ''; renderCandidates();
+  $('model').value = ''; renderNameConflict(); renderCandidates();
 }
+
+function renderComboList() {
+  const list = $('combo-list');
+  const scrollTop = list.scrollTop;
+  const selected = state.combos.findIndex(c => c.id === draft?.id);
+  const reorderable = state.combos.length > 1;
+  list.replaceChildren(...state.combos.map((c, index) => {
+    const item = node('li'); item.dataset.index = index;
+    const b = button('', () => { selectCombo(c); list.children[index]?.firstElementChild.focus(); });
+    b.append(node('span', c.name, 'combo-list-name'));
+    if (!c.enabled) b.append(node('small', 'Disabled'));
+    if (index === selected) b.setAttribute('aria-current', 'true');
+    item.append(b);
+    if (reorderable) {
+      const handle = dragHandle(`Reorder combo ${c.name}`, 'combo-order-help');
+      handle.addEventListener('click', () => {
+        if (index !== selected) selectCombo(c);
+        $(index > 0 ? 'combo-up' : 'combo-down').focus();
+      });
+      item.append(handle);
+    }
+    return item;
+  }));
+  list.scrollTop = scrollTop;
+  $('combo-order-help').hidden = !reorderable;
+  $('combo-order-buttons').hidden = !reorderable || selected < 0;
+  $('combo-up').disabled = selected <= 0;
+  $('combo-down').disabled = selected < 0 || selected >= state.combos.length - 1;
+}
+
+async function moveCombo(from, to, control) {
+  if (from < 0 || to < 0 || to >= state.combos.length || from === to || busy) return;
+  const combos = [...state.combos];
+  const [moved] = combos.splice(from, 1);
+  combos.splice(to, 0, moved);
+  // Do not save or discard the open editor's draft as part of a list move.
+  let saved = false;
+  await action(async () => {
+    state = await api(apiBase + '/settings', { ...state, combos });
+    renderComboList(); renderGrants();
+    saved = true;
+    show(`${moved.name} moved to position ${to + 1} of ${combos.length}.`);
+  });
+  const handle = $('combo-list').children[saved ? to : from]?.querySelector('.drag-handle');
+  const button = control && $(control);
+  (button && !button.disabled ? button : handle)?.focus();
+}
+
+function renderNameConflict() {
+  const name = draft.name.trim().toLowerCase();
+  const existing = state.combos.find(c => c.id !== draft.id && c.name.toLowerCase() === name);
+  const models = modelNames.get(name);
+  let message = '';
+  if (existing) message = `A Combo Access combo named “${existing.name}” already exists.`;
+  else if (models?.length) {
+    const providers = sorted(new Set(models.map(m => providerDisplay(m.provider)))).join(', ');
+    message = `“${models[0].model}” is already registered in CPA by ${providers}. Choose a different combo name, or rename that model alias in Management Center first.`;
+  }
+  $('name-conflict').hidden = !message;
+  $('name-conflict').textContent = message;
+  const invalid = $('name').validity.patternMismatch;
+  $('name-help').hidden = !invalid;
+  $('name').setAttribute('aria-invalid', String(invalid || !!message));
+}
+
+function renderBackupWarning() {
+  const box = $('backup-health');
+  const items = draft?.enabled ? (backupWarnings[draft.id] || []) : [];
+  box.hidden = items.length === 0;
+  box.textContent = items.length ? `Backup unavailable — sign in again in Management Center → Auth Files. Affected: ${items.map(({model, provider}) => `${model} (${providerDisplay(provider)})`).join(', ')}.` : '';
+}
+
 function providerLabel(id, model) {
   const name = providerDisplay(id);
   return modelsByID.get(model)?.some(other => other !== id && providerDisplay(other) === name) ? id : name;
@@ -346,41 +433,69 @@ function modelLabel(target) {
 }
 
 function renderCandidates() {
+  const combos = new Map(state.combos.map(combo => [combo.id, combo]));
+  const availableCombos = new Map();
+  function isAvailable(target) {
+    if (target.combo_id) {
+      if (!availableCombos.has(target.combo_id)) {
+        const child = combos.get(target.combo_id);
+        availableCombos.set(target.combo_id, !!child?.enabled && child.models.some(isAvailable));
+      }
+      return availableCombos.get(target.combo_id);
+    }
+    return typeof target === 'string' ? modelsByID.has(target) :
+      (modelsByID.get(target.model)?.includes(target.provider) ?? false);
+  }
+  const available = draft.models.map(isAvailable);
+  const empty = $('no-available-models');
+  empty.hidden = !$('enabled').checked || !draft.models.length || available.some(Boolean);
   $('candidates').hidden = draft.models.length === 0;
   const items = draft.models.map((target, index) => {
     const [name, provider] = modelLabel(target);
     const value = `${name} · ${provider}`;
-    const li = node('li'); const row = node('div', null, 'candidate'); const controls = node('div', null, 'buttons');
+    const li = node('li'); const row = node('div', null, 'candidate');
     const label = node('span', null, 'candidate-label');
-    label.append(node('code', name), node('span', provider, target.combo_id ? 'model-provider combo-badge' : 'model-provider'));
+    label.append(node('code', name), node('span', target.combo_id ? 'Combo' : provider, target.combo_id ? 'model-provider combo-badge' : 'model-provider'));
+    if (!available[index]) {
+      row.classList.add('candidate-skipped');
+      const status = node('span', 'Skipped', 'candidate-unavailable');
+      status.append(node('span', ' — unavailable', 'visually-hidden'));
+      label.append(status);
+    }
     const order = node('span', index + 1, 'model-order'); order.setAttribute('aria-hidden', 'true');
     li.dataset.index = index;
     li.classList.toggle('is-reordering', keyboardDrag?.index === index);
-    const handle = node('button', null, 'drag-handle'); handle.type = 'button';
+    const handle = dragHandle(`Reorder ${value}`, 'reorder-help');
     handle.disabled = draft.models.length < 2;
-    handle.setAttribute('aria-label', `Reorder ${value}`);
-    handle.setAttribute('aria-describedby', 'reorder-help');
     handle.setAttribute('aria-pressed', String(keyboardDrag?.index === index));
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 16 20'); svg.setAttribute('aria-hidden', 'true');
-    for (const x of [5, 11]) for (const y of [4, 10, 16]) {
-      const dot = document.createElementNS(svg.namespaceURI, 'circle');
-      dot.setAttribute('cx', x); dot.setAttribute('cy', y); dot.setAttribute('r', '1.5'); dot.setAttribute('fill', 'currentColor');
-      svg.append(dot);
-    }
-    handle.append(svg);
     const remove = button('×', () => {
       keyboardDrag = null;
       draft.models.splice(index, 1); renderCandidates();
       const next = $('candidates').children[Math.min(index, draft.models.length - 1)];
-      (next?.querySelector('button:last-child') || $('model')).focus();
+      (next?.querySelector('.remove-candidate') || $('model')).focus();
       $('model-status').textContent = `Removed ${name} from ${provider}.`;
     });
+    remove.className = 'remove-candidate';
     remove.setAttribute('aria-label', `Remove ${value}`);
-    controls.append(remove); row.append(handle, order, label, controls); li.append(row); return li;
+    row.append(handle, order, label, remove); li.append(row); return li;
   });
   renderingCandidates = true;
   try { $('candidates').replaceChildren(...items); } finally { renderingCandidates = false; }
+}
+
+function dragHandle(label, help) {
+  const handle = node('button', null, 'drag-handle'); handle.type = 'button';
+  handle.setAttribute('aria-label', label);
+  handle.setAttribute('aria-describedby', help);
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 16 20'); svg.setAttribute('aria-hidden', 'true');
+  for (const x of [5, 11]) for (const y of [4, 10, 16]) {
+    const dot = document.createElementNS(svg.namespaceURI, 'circle');
+    dot.setAttribute('cx', x); dot.setAttribute('cy', y); dot.setAttribute('r', '1.5'); dot.setAttribute('fill', 'currentColor');
+    svg.append(dot);
+  }
+  handle.append(svg);
+  return handle;
 }
 
 function moveCandidate(from, to) {
@@ -398,23 +513,19 @@ function announcePosition(index, verb = 'Moved') {
 
 function finishPointerDrag(drop) {
   if (!pointerDrag) return;
-  const { id, from, to, started } = pointerDrag;
+  const { id, from, to, started, list, move } = pointerDrag;
   pointerDrag = null;
-  const list = $('candidates');
   if (list.hasPointerCapture(id)) list.releasePointerCapture(id);
   list.children[from]?.classList.remove('is-dragging');
   list.children[to]?.classList.remove('drop-before', 'drop-after');
-  if (drop && started && to >= 0 && to !== from) {
-    moveCandidate(from, to);
-    renderCandidates(); focusCandidate(to); announcePosition(to);
-  }
+  if (drop && started && to >= 0 && to !== from) move(from, to);
 }
 
 function dragDestination(event, list) {
   const bounds = list.getBoundingClientRect();
   if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) return -1;
-  const target = document.elementFromPoint(event.clientX, event.clientY)?.closest('#candidates > li');
-  if (target) return Number(target.dataset.index);
+  const target = document.elementFromPoint(event.clientX, event.clientY)?.closest('li');
+  if (target?.parentElement === list) return Number(target.dataset.index);
   let nearest = -1, distance = Infinity;
   for (const item of list.children) {
     const rect = item.getBoundingClientRect();
@@ -429,7 +540,7 @@ function dragDestination(event, list) {
 function trackPointerDrag(event) {
   const drag = pointerDrag;
   if (!drag || drag.id !== event.pointerId) return;
-  const list = $('candidates');
+  const { list } = drag;
   if (!drag.started) {
     if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
     drag.started = true;
@@ -559,9 +670,198 @@ function selectKey() {
   keyDraft = key ? { scope: key, combos: new Set(saved?.combos || []), models: new Set(saved?.direct_models || []) } : null;
   $('no-keys').hidden = !!key; $('grant-editor').hidden = !key; $('reset').hidden = !saved; $('confirm-reset').hidden = true;
   $('filter').value = '';
-  $('current-policy').textContent = saved ? 'This key is limited to its saved choices.' : 'No saved rules. This key keeps its existing direct-model access and cannot use combos created here.';
-  if (keyDraft) renderGrants();
+  $('restrict-label').hidden = !!saved;
+  $('restrict-key').checked = !!saved;
+  const limit = state.limits?.[key];
+  $('limit-period').value = limit?.period || '';
+  $('limit-tokens').value = limit ? millions(limit.tokens) : '';
+  $('usage').hidden = true; $('usage-status').hidden = true;
+  if (keyDraft) { renderGrants(); editLimit(); refreshUsage(); }
 }
+
+function tokenCount(value) { return value.toLocaleString('en-US'); }
+// Move the decimal point as text so even a one-token limit round-trips exactly.
+function millions(tokens) {
+  const digits = String(tokens).padStart(7, '0');
+  const fraction = digits.slice(-6).replace(/0+$/, '');
+  return tokenCount(Number(digits.slice(0, -6))) + (fraction ? `.${fraction}` : '');
+}
+function tokenAmount() {
+  const value = $('limit-tokens').value.trim();
+  if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)?(?:\.\d{0,6})?$/.test(value)) return NaN;
+  const [whole, fraction = ''] = value.replaceAll(',', '').split('.');
+  const tokens = Number(whole + fraction.padEnd(6, '0'));
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : NaN;
+}
+const compactNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+function compactTokens(tokens) {
+  if (tokens < 1000) return tokenCount(tokens);
+  // Promote a rounded 1,000K to 1M (and 1,000M to 1B).
+  for (const [scale, unit] of [[1e3, 'K'], [1e6, 'M'], [1e9, 'B']]) {
+    const scaled = tokens / scale;
+    if (unit === 'B' || Math.round(scaled * 100) < 1000 * 100) return compactNumber.format(scaled) + unit;
+  }
+}
+function matchesSavedLimit() {
+  const limit = state.limits?.[keyDraft?.scope];
+  return !!limit && limit.period === $('limit-period').value && limit.tokens === tokenAmount();
+}
+function editLimit() {
+  const period = $('limit-period').value;
+  $('limit-amount').hidden = !period;
+  const amount = tokenAmount();
+  $('limit-exact').textContent = !period || !amount ? '' : `${tokenCount(amount)} ${amount === 1 ? 'token' : 'tokens'}`;
+  $('limit-tokens').removeAttribute('aria-invalid'); $('limit-error').hidden = true;
+  const notes = { daily: 'Resets at midnight UTC.', weekly: 'Resets on Monday at midnight UTC.',
+    monthly: 'Resets on the first day of each month at midnight UTC.', never: 'Only a manual reset clears this allowance.' };
+  $('limit-note').hidden = !period;
+  $('limit-note').textContent = period ? `${matchesSavedLimit() ? '' : notes[period] + ' '}Running requests can exceed the limit.` : '';
+  if (!matchesSavedLimit()) { $('usage').hidden = true; $('usage-status').hidden = true; }
+}
+function showUsage(v) {
+  const { tokens } = state.limits[keyDraft.scope];
+  const percent = v.used / tokens * 100;
+  const exact = `${tokenCount(v.used)} of ${tokenCount(tokens)} tokens used`;
+  const used = compactTokens(v.used), total = compactTokens(tokens);
+  // Don't make a nearly exhausted key look exhausted just because of rounding.
+  $('usage-amount').textContent = used === total && v.used !== tokens ? exact : `${used} of ${total} tokens used`;
+  $('usage-amount').title = exact;
+  $('usage-percent').textContent = percent > 0 && percent < 0.1 ? '<0.1%' :
+    percent > 99.9 && percent < 100 ? '>99.9%' : `${Number(percent.toFixed(1))}%`;
+  $('usage-meter').value = Math.min(100, percent);
+  $('usage-meter').setAttribute('aria-valuetext', exact);
+  $('usage').classList.toggle('exhausted', v.used >= tokens);
+  const reset = v.reset_at ? ` · Resets ${new Date(v.reset_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })} at 00:00 UTC` : '';
+  $('usage-detail').textContent = (v.used >= tokens ? 'Limit reached' : `${compactTokens(tokens - v.used)} remaining`) + reset;
+  $('usage-detail').title = `${tokenCount(Math.max(0, tokens - v.used))} tokens remaining`;
+  $('usage-missing').hidden = !v.unreported;
+  $('usage-missing').textContent = `Excluded ${tokenCount(v.unreported)} model ${v.unreported === 1 ? "call" : "calls"} with no reported usage.`;
+  $('usage-status').hidden = true; $('usage').hidden = false;
+}
+let usageRequest = 0, usageByKey = {};
+function renderKeyUsage(error = '') {
+  // Update labels in place so polling never changes the selection or the draft.
+  const options = $('key').options;
+  keys.forEach(({ scope, label }, i) => {
+    const limit = state.limits?.[scope], usage = usageByKey[scope];
+    let summary = 'Unlimited';
+    if (limit) {
+      if (!usage) summary = error ? 'Usage unavailable' : 'Loading usage…';
+      else if (usage.used >= limit.tokens) summary = 'Limit reached';
+      else {
+        const used = compactTokens(usage.used), total = compactTokens(limit.tokens);
+        summary = used === total ? `${tokenCount(limit.tokens - usage.used)} left` : `${used} / ${total}`;
+      }
+    }
+    const text = `${label} · ${summary}`;
+    if (options[i].text !== text) options[i].text = text;
+  });
+}
+async function refreshUsage() {
+  if (!keyDraft || $('access').hidden || (!token && !ohMyCPA) || !keys.some(k => state.limits?.[k.scope])) return;
+  const request = ++usageRequest, revision = state.revision;
+  const isCurrent = () => request === usageRequest && revision === state.revision;
+  let error = '';
+  try {
+    const result = await api(apiBase + '/usage-summary');
+    if (!isCurrent()) return;
+    if (result.revision !== revision) throw new Error('Settings changed. Reload to see current usage.');
+    usageByKey = result.usage;
+    error = 'Usage unavailable for this key. Check usage storage and reload.';
+  } catch (e) {
+    if (!isCurrent()) return;
+    usageByKey = {};
+    error = e.message;
+  }
+  renderKeyUsage(error);
+  if (!matchesSavedLimit()) return;
+  const usage = usageByKey[keyDraft.scope];
+  if (usage) showUsage(usage);
+  else {
+    $('usage').hidden = true;
+    $('usage-status').textContent = error; $('usage-status').hidden = false;
+  }
+}
+setInterval(() => {
+  if (!document.hidden && !$('workspace').hidden && !busy && !$('usage-confirm').open) refreshUsage();
+}, 15000);
+$('limit-period').addEventListener('change', () => { editLimit(); refreshUsage(); });
+$('limit-tokens').addEventListener('input', editLimit);
+$('limit-tokens').addEventListener('change', () => {
+  const n = tokenAmount();
+  if (n) $('limit-tokens').value = millions(n);
+  refreshUsage();
+});
+$('reset-usage').addEventListener('click', () => {
+  $('usage-confirm-text').textContent = `Clear all recorded usage for ${keys[$('key').selectedIndex].label}? The limit and access rules will not change.`;
+  $('usage-confirm-error').hidden = true; $('usage-confirm').showModal();
+});
+$('usage-cancel').addEventListener('click', () => $('usage-confirm').close());
+$('usage-confirm').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+$('usage-confirm-reset').addEventListener('click', () => action(async () => {
+  ++usageRequest;
+  $('usage-confirm-reset').disabled = $('usage-cancel').disabled = true;
+  $('usage-confirm-error').hidden = true;
+  try {
+    const usage = await api(apiBase + '/usage/reset', { scope: keyDraft.scope, revision: state.revision });
+    usageByKey[keyDraft.scope] = usage;
+    renderKeyUsage('Usage unavailable'); showUsage(usage); $('usage-confirm').close(); show('Token usage reset.');
+  } catch (error) {
+    if (!$('usage-confirm').open) throw error;
+    $('usage-confirm-error').textContent = error.message; $('usage-confirm-error').hidden = false;
+  } finally { $('usage-confirm-reset').disabled = $('usage-cancel').disabled = false; }
+}));
+$('restrict-key').addEventListener('change', () => {
+  if (!$('restrict-key').checked) { keyDraft.combos.clear(); keyDraft.models.clear(); }
+  renderGrants();
+});
+
+function renderGrants() {
+  if (!keyDraft) return;
+  const restricted = $('restrict-key').checked;
+  const combos = state.combos.filter(c => keyDraft.combos.has(c.id));
+  const blocked = restricted && !keyDraft.models.size && !combos.some(c => c.enabled);
+  $('current-policy').hidden = restricted && !blocked;
+  $('current-policy').classList.toggle('danger', blocked);
+  $('current-policy').textContent = blocked ? 'Saving will block all models and combos for this key.' :
+    'Default access. Choosing items limits this key to your selections.';
+  function summarize(names) {
+    const visible = names.slice(0, 4).join(', ');
+    return names.length > 4 ? `${visible} +${names.length - 4} more` : visible || 'None';
+  }
+  $('combo-summary').textContent = summarize(combos.map(c => c.enabled ? c.name : `${c.name} (disabled)`));
+  $('direct-summary').textContent = restricted ? summarize(sorted(keyDraft.models)) : 'Default direct access';
+}
+
+// The dialog edits a copy. Only Done updates the local draft; Save access persists it.
+let grantPicker = null;
+function openGrants(kind) {
+  const combos = kind === 'combos';
+  grantPicker = { kind, selected: new Set(keyDraft[kind]) };
+  $('grant-title').textContent = combos ? 'Allowed combos' : 'Allowed direct models';
+  $('grant-help').textContent = !$('restrict-key').checked ?
+    'Choosing any item replaces default access. Only selected combos and direct models will be allowed.' :
+    combos ? 'No selection means no combo access.' : 'Each model ID applies across providers. No selection means no direct access.';
+  $('filter').placeholder = $('filter-label').textContent = combos ? 'Search combos' : 'Search direct models';
+  $('filter').value = '';
+  renderGrantOptions();
+  $('grant-dialog').showModal();
+  $('filter').focus();
+}
+$('choose-combos').addEventListener('click', () => openGrants('combos'));
+$('choose-models').addEventListener('click', () => openGrants('models'));
+$('cancel-grants').addEventListener('click', () => $('grant-dialog').close());
+$('apply-grants').addEventListener('click', () => {
+  keyDraft[grantPicker.kind] = grantPicker.selected;
+  if (grantPicker.selected.size) $('restrict-key').checked = true;
+  renderGrants(); $('grant-dialog').close();
+});
+$('grant-dialog').addEventListener('close', () => {
+  if ($('grant-dialog').open) return;
+  grantPicker = null;
+  $('select-all').onchange = null;
+  $('grant-options').replaceChildren();
+});
 function check(title, value, set, sync) {
   const label = node('label', null, 'check'); const field = node('input'); field.type = 'checkbox'; field.checked = set.has(value);
   field.addEventListener('change', () => {
@@ -570,14 +870,23 @@ function check(title, value, set, sync) {
   });
   label.append(field, node('span', title, 'monospace')); return label;
 }
-function renderGrantList(listID, allID, choices, selected, emptyText) {
-  const all = $(allID);
+function renderGrantOptions() {
+  if (!grantPicker) return;
+  const { kind, selected } = grantPicker;
+  const filter = $('filter').value.trim().toLowerCase();
+  const label = id => [id, modelsByID.get(id)?.map(provider => providerLabel(provider, id)).join(', ')].filter(Boolean).join(' · ');
+  const choices = (kind === 'combos' ? state.combos.map(c => [c.id, c.enabled ? c.name : `${c.name} (disabled)`]) :
+    sorted(new Set([...modelsByID.keys(), ...selected])).map(id => [id, label(id)]))
+    .filter(([, title]) => title.toLowerCase().includes(filter));
+  const all = $('select-all');
+  $('select-all-label').textContent = `Select all ${filter ? 'matching ' : ''}${kind}`;
   const rows = choices.map(([value, title]) => {
     const label = check(title, value, selected, sync);
     return { value, label, field: label.firstElementChild };
   });
   function sync() {
     const count = rows.filter(({ field }) => field.checked).length;
+    $('selected-count').textContent = `${selected.size} selected`;
     all.disabled = rows.length === 0;
     all.checked = count > 0 && count === rows.length;
     all.indeterminate = count > 0 && count < rows.length;
@@ -590,20 +899,8 @@ function renderGrantList(listID, allID, choices, selected, emptyText) {
     sync();
   };
   sync();
-  $(listID).replaceChildren(...(rows.length ? rows.map(({ label }) => label) : [node('p', emptyText, 'muted')]));
-}
-function renderGrants() {
-  if (!keyDraft) return;
-  const choices = state.combos.map(c => [c.id, c.enabled ? c.name : `${c.name} (disabled)`]);
-  renderGrantList('combo-grants', 'all-combos', choices, keyDraft.combos, 'No combos yet.');
-  renderDirect();
-}
-function renderDirect() {
-  const filter = $('filter').value.trim().toLowerCase();
-  const label = id => [id, modelsByID.get(id)?.map(provider => providerLabel(provider, id)).join(', ')].filter(Boolean).join(' · ');
-  const list = sorted(new Set([...modelsByID.keys(), ...keyDraft.models])).filter(n => label(n).toLowerCase().includes(filter));
-  $('all-models-label').textContent = filter ? 'Select all matching models' : 'Select all models';
-  renderGrantList('direct-grants', 'all-models', list.map(n => [n, label(n)]), keyDraft.models, 'No matching direct models.');
+  $('grant-options').replaceChildren(...(rows.length ? rows.map(({ label }) => label) : [node('p', `No matching ${kind}.`, 'muted')]));
+  $('grant-options').scrollTop = 0;
 }
 
 $('login').addEventListener('submit', event => {
@@ -623,31 +920,51 @@ $('reload').addEventListener('click', () => action(load));
 $('tab-combos').addEventListener('click', () => selectTab('combos'));
 $('tab-access').addEventListener('click', () => selectTab('access'));
 $('add-combo').addEventListener('click', () => { selectCombo({ id: hex(crypto.getRandomValues(new Uint8Array(16)).buffer), name: '', enabled: true, models: [] }); $('name').focus(); });
-$('name').addEventListener('input', () => { draft.name = $('name').value; });
-$('enabled').addEventListener('change', () => { draft.enabled = $('enabled').checked; });
+$('name').addEventListener('input', () => { draft.name = $('name').value; renderNameConflict(); });
+$('enabled').addEventListener('change', () => { draft.enabled = $('enabled').checked; renderBackupWarning(); });
+$('enabled').addEventListener('change', () => {
+  if (draft) renderCandidates();
+});
+function enablePointerReorder(list, move, prepare) {
+  list.addEventListener('pointerdown', event => {
+    const handle = event.target.closest('.drag-handle');
+    if (!handle || handle.disabled || busy || pointerDrag || !event.isPrimary || event.button !== 0) return;
+    event.preventDefault();
+    const index = Number(handle.closest('li').dataset.index);
+    prepare?.();
+    handle.focus({ preventScroll: true });
+    list.setPointerCapture(event.pointerId);
+    pointerDrag = { list, move, id: event.pointerId, from: index, to: -1, x: event.clientX, y: event.clientY, started: false };
+  });
+  list.addEventListener('pointermove', trackPointerDrag);
+  list.addEventListener('pointerup', event => {
+    if (pointerDrag?.id !== event.pointerId) return;
+    trackPointerDrag(event); finishPointerDrag(true);
+  });
+  for (const type of ['pointercancel', 'lostpointercapture']) {
+    list.addEventListener(type, event => { if (pointerDrag?.id === event.pointerId) finishPointerDrag(false); });
+  }
+}
+
+enablePointerReorder($('combo-list'), moveCombo);
+for (const [id, step] of [['combo-up', -1], ['combo-down', 1]]) {
+  $(id).addEventListener('click', () => {
+    const from = state.combos.findIndex(c => c.id === draft?.id);
+    moveCombo(from, from + step, id);
+  });
+}
 const candidateList = $('candidates');
-candidateList.addEventListener('pointerdown', event => {
-  const handle = event.target.closest('.drag-handle');
-  if (!handle || handle.disabled || busy || pointerDrag || !event.isPrimary || event.button !== 0) return;
-  event.preventDefault();
-  const index = Number(handle.closest('li').dataset.index);
+enablePointerReorder(candidateList, (from, to) => {
+  moveCandidate(from, to);
+  renderCandidates(); focusCandidate(to); announcePosition(to);
+}, () => {
   if (keyboardDrag) {
     candidateList.querySelector('.is-reordering')?.classList.remove('is-reordering');
     candidateList.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
     keyboardDrag = null;
   }
-  closeModelPicker(); handle.focus({ preventScroll: true });
-  candidateList.setPointerCapture(event.pointerId);
-  pointerDrag = { id: event.pointerId, from: index, to: -1, x: event.clientX, y: event.clientY, started: false };
+  closeModelPicker();
 });
-candidateList.addEventListener('pointermove', trackPointerDrag);
-candidateList.addEventListener('pointerup', event => {
-  if (pointerDrag?.id !== event.pointerId) return;
-  trackPointerDrag(event); finishPointerDrag(true);
-});
-for (const type of ['pointercancel', 'lostpointercapture']) {
-  candidateList.addEventListener(type, event => { if (pointerDrag?.id === event.pointerId) finishPointerDrag(false); });
-}
 candidateList.addEventListener('keydown', handleReorderKeys);
 candidateList.addEventListener('focusout', event => {
   if (keyboardDrag && !renderingCandidates && event.target !== event.relatedTarget) {
@@ -694,14 +1011,25 @@ $('do-delete').addEventListener('click', () => action(async () => {
   await save({ ...state, keys: policies, combos: state.combos.filter(c => c.id !== draft.id) });
   selectCombo(state.combos[0]); selectKey(); $('add-combo').focus(); show('Combo deleted.');
 }));
-$('key').addEventListener('change', selectKey);
-$('filter').addEventListener('input', renderDirect);
-$('save-grants').addEventListener('click', () => action(async () => {
-  const available = await readCPAKeys(false);
-  if (!available.some(k => k.scope === keyDraft.scope)) throw new Error('This key no longer exists. Reload the page.');
-  await save({ ...state, keys: { ...state.keys, [keyDraft.scope]: { combos: [...keyDraft.combos], direct_models: sorted(keyDraft.models) } } });
-  selectKey(); show('Key access saved.');
-}));
+$('key').addEventListener('change', () => { show(''); selectKey(); });
+$('filter').addEventListener('input', renderGrantOptions);
+$('save-grants').addEventListener('click', () => {
+  const period = $('limit-period').value, tokens = tokenAmount();
+  if (period && !tokens) {
+    $('limit-error').textContent = 'Enter a positive amount in millions with up to 6 decimal places, e.g. 0.1 for 100,000 tokens.';
+    $('limit-error').hidden = false; $('limit-tokens').setAttribute('aria-invalid', 'true'); $('limit-tokens').focus(); return;
+  }
+  action(async () => {
+    const available = await readCPAKeys(false);
+    if (!available.some(k => k.scope === keyDraft.scope)) throw new Error('This key no longer exists. Reload the page.');
+    const limits = { ...state.limits }, policies = { ...state.keys };
+    if (period) limits[keyDraft.scope] = { tokens, period };
+    else delete limits[keyDraft.scope];
+    if ($('restrict-key').checked) policies[keyDraft.scope] = { combos: [...keyDraft.combos], direct_models: sorted(keyDraft.models) };
+    await save({ ...state, keys: policies, limits });
+    selectKey(); show('Key access saved.');
+  });
+});
 $('reset').addEventListener('click', () => { $('confirm-reset').hidden = false; $('cancel-reset').focus(); });
 $('cancel-reset').addEventListener('click', () => { $('confirm-reset').hidden = true; $('reset').focus(); });
 $('do-reset').addEventListener('click', () => action(async () => {

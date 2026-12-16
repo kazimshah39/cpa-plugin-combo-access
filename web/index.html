@@ -9,7 +9,7 @@
 </head>
 <body>
 <main>
-  <header class="intro"><h1>Combo Access</h1><p>Create model combos and choose which API keys can use them.</p></header>
+  <header class="intro"><h1>Combo Access</h1></header>
   <section id="connect" class="panel connect" aria-labelledby="connect-title">
     <h2 id="connect-title">Connect to CLIProxyAPI</h2>
     <p class="muted small">This page connects automatically when you sign in to Management Center with Remember password enabled.</p>
@@ -23,21 +23,34 @@
       <button id="reload" class="refresh">Reload</button>
     </nav>
     <section id="combos" aria-labelledby="tab-combos" class="split">
-      <aside><button id="add-combo" class="primary">New combo</button><ul id="combo-list" class="choices"></ul></aside>
+      <aside>
+        <button id="add-combo" class="primary"><span aria-hidden="true">＋</span> New combo</button>
+        <ul id="combo-list" class="choices" role="list" aria-label="Combos in display order"></ul>
+        <p id="combo-order-help" class="visually-hidden" hidden>Drag to change the display order, or use the move buttons.</p>
+        <div id="combo-order-buttons" class="combo-order-buttons" hidden>
+          <span class="muted small">Display order</span>
+          <button id="combo-up" type="button" aria-label="Move up" title="Move up">↑</button>
+          <button id="combo-down" type="button" aria-label="Move down" title="Move down">↓</button>
+        </div>
+      </aside>
       <div class="panel">
         <p id="empty-combo" class="muted">Select a combo or create one to get started.</p>
         <form id="combo-editor" hidden>
-          <div class="bar"><h2 id="combo-title">New combo</h2><label class="check"><input id="enabled" type="checkbox"> Enabled</label></div>
-          <label for="name">Combo name</label><input id="name" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" placeholder="Opus" aria-describedby="name-help" spellcheck="false">
-<p id="name-help" class="muted small">Start with a letter or number. Use up to 80 letters (A–Z or a–z), numbers, hyphens, underscores, or dots. Use the exact name in API requests.</p>
-          <h3>Fallback order</h3><p class="muted small">Drag the handles to reorder models and combos. A child combo tries its models in its own order before the next entry.</p>
+          <h2 id="combo-title" class="visually-hidden">New combo</h2>
+          <div class="bar"><label for="name">Combo name</label><label class="check"><input id="enabled" type="checkbox"> Enabled</label></div>
+          <input id="name" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" placeholder="Opus" aria-describedby="name-help name-conflict" spellcheck="false">
+          <p id="name-help" class="danger small" hidden>Start with a letter or number. Use letters, digits, dots, hyphens or underscores.</p>
+          <p id="name-conflict" class="small danger" role="status" hidden></p>
+          <h3>Fallback order</h3><p class="muted small">First choice at the top. Drag to reorder.</p>
+          <div id="backup-health" class="backup-warning small" role="status" hidden></div>
           <p id="reorder-help" class="visually-hidden">Press Space or Enter to pick up a model, use the arrow keys to move it, and press Space or Enter to drop it. Press Escape to cancel.</p>
-          <div class="model-field">
-            <ol id="candidates" aria-label="Selected entries in fallback order" hidden></ol>
+          <div>
+            <ol id="candidates" role="list" aria-label="Selected entries in fallback order" hidden></ol>
+            <p id="no-available-models" class="small" role="status" hidden>No available models. Re-enable a provider or add an available model.</p>
             <div id="model-picker" class="model-picker">
               <label for="model" class="visually-hidden">Add model or combo</label>
               <div class="model-search">
-                <input id="model" type="text" role="combobox" aria-expanded="false" aria-controls="model-options" aria-autocomplete="list" placeholder="Search models, providers, or combos…" autocomplete="off" spellcheck="false">
+                <input id="model" type="text" role="combobox" aria-expanded="false" aria-controls="model-options" aria-autocomplete="list" placeholder="Add a model or combo…" autocomplete="off" spellcheck="false">
                 <span class="picker-chevron" aria-hidden="true">⌄</span>
               </div>
               <div id="model-popup" class="model-popup" hidden>
@@ -53,19 +66,63 @@
       </div>
     </section>
     <section id="access" aria-labelledby="tab-access" class="panel" hidden>
-      <label for="key">API key</label><select id="key"></select>
+      <div class="key-row"><label for="key">API key</label><select id="key"></select></div>
       <p id="no-keys" class="muted" hidden>No existing CPA client keys were found.</p>
       <div id="grant-editor" hidden>
-        <p id="current-policy" class="muted"></p>
-        <div class="grants">
-          <div><h3>Allowed combos</h3><p class="muted small">None selected means no access to combos created here.</p><label class="check grant-all"><input id="all-combos" type="checkbox"> Select all combos</label><div id="combo-grants" class="check-list"></div></div>
-          <div><h3>Allowed direct models</h3><p class="muted small">None selected means no direct access. A model grant applies to that model ID across providers.</p><label for="filter" class="visually-hidden">Search direct models</label><input id="filter" type="search" placeholder="Search model IDs" autocomplete="off"><label class="check grant-all"><input id="all-models" type="checkbox"> <span id="all-models-label">Select all models</span></label><div id="direct-grants" class="check-list"></div></div>
-        </div>
+        <section class="allowance" aria-labelledby="limit-heading">
+          <div class="limit-settings"><div class="limit-fields">
+            <div><label id="limit-heading" for="limit-period">Token limit</label>
+              <select id="limit-period"><option value="">Unlimited</option><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="never">Never reset</option></select></div>
+            <div id="limit-amount" hidden>
+              <label for="limit-tokens">Amount <span class="visually-hidden">in millions of tokens</span></label>
+              <div class="limit-input">
+                <input id="limit-tokens" type="text" inputmode="decimal" autocomplete="off" placeholder="0.1" aria-describedby="limit-exact limit-error">
+                <span class="muted small" aria-hidden="true">M tokens</span>
+              </div>
+              <output id="limit-exact" for="limit-tokens" class="muted small"></output>
+            </div>
+          </div>
+          <p id="limit-error" class="danger small" role="alert" hidden></p>
+          <p id="limit-note" class="muted small" hidden></p></div>
+          <div id="usage" hidden>
+            <div class="usage-summary"><strong id="usage-amount"></strong><span id="usage-percent"></span></div>
+            <progress id="usage-meter" max="100" value="0" aria-label="Token allowance used"></progress>
+            <div class="usage-summary"><span id="usage-detail" class="muted small"></span><button type="button" id="reset-usage">Reset usage</button></div>
+            <p id="usage-missing" class="muted small" hidden></p>
+          </div>
+          <p id="usage-status" class="small" role="status" hidden></p>
+        </section>
+        <section class="grants" aria-labelledby="permissions-title">
+          <div class="bar"><h2 id="permissions-title">Permissions</h2>
+            <label id="restrict-label" class="check" hidden><input type="checkbox" id="restrict-key"> Use custom permissions</label>
+          </div>
+          <p id="current-policy" class="muted small"></p>
+          <div class="permission-row"><div><h3>Allowed combos</h3><p id="combo-summary"></p></div>
+            <button id="choose-combos" aria-label="Choose combos" aria-haspopup="dialog">Choose</button></div>
+          <div class="permission-row"><div><h3>Allowed direct models</h3><p id="direct-summary"></p></div>
+            <button id="choose-models" aria-label="Choose direct models" aria-haspopup="dialog">Choose</button></div>
+        </section>
         <div class="actions"><button id="reset" class="danger">Remove saved rules</button><button id="save-grants" class="primary">Save access</button></div>
-        <div id="confirm-reset" class="confirm" hidden><p>Remove these rules? The key will regain its default direct-model access and lose access to combos created here.</p><button id="cancel-reset">Cancel</button> <button id="do-reset" class="danger">Remove rules</button></div>
+        <div id="confirm-reset" class="confirm" hidden><p>Remove access rules? This restores default direct-model access and removes combo grants. The token limit stays unchanged.</p><button id="cancel-reset">Cancel</button> <button id="do-reset" class="danger">Remove rules</button></div>
       </div>
     </section>
   </div>
+  <dialog id="grant-dialog" aria-labelledby="grant-title" aria-describedby="grant-help">
+    <h2 id="grant-title"></h2>
+    <p id="grant-help" class="muted small"></p>
+    <label for="filter" id="filter-label" class="visually-hidden">Search direct models</label>
+    <input id="filter" type="search" autocomplete="off" autofocus>
+    <div class="selection-bar"><label class="check"><input id="select-all" type="checkbox"> <span id="select-all-label"></span></label>
+      <span class="muted small" id="selected-count" role="status"></span></div>
+    <div id="grant-options" class="check-list"></div>
+    <div class="actions"><button id="cancel-grants">Cancel</button><button id="apply-grants" class="primary">Done</button></div>
+  </dialog>
+  <dialog id="usage-confirm" aria-labelledby="usage-confirm-title">
+    <h2 id="usage-confirm-title">Reset token usage?</h2>
+    <p id="usage-confirm-text"></p>
+    <p id="usage-confirm-error" class="danger small" role="alert" hidden></p>
+    <div class="actions"><button type="button" id="usage-cancel" autofocus>Cancel</button><button type="button" id="usage-confirm-reset" class="danger">Reset usage</button></div>
+  </dialog>
 </main>
 </body>
 </html>

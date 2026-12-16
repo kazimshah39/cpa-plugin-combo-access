@@ -5,13 +5,12 @@ import (
 	"embed"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -27,7 +26,9 @@ func managementRegistration() pluginapi.ManagementRegistrationResponse {
 	return pluginapi.ManagementRegistrationResponse{
 		Routes: []pluginapi.ManagementRoute{
 			{Method: "GET", Path: managementBase + "/settings"}, {Method: "PUT", Path: managementBase + "/settings"},
-			{Method: "GET", Path: managementBase + "/models"},
+			{Method: "GET", Path: managementBase + "/models"}, {Method: "GET", Path: managementBase + "/backup-health"},
+			{Method: "GET", Path: managementBase + "/usage"}, {Method: "PUT", Path: managementBase + "/usage/reset"},
+			{Method: "GET", Path: managementBase + "/usage-summary"},
 		},
 		Resources: []pluginapi.ResourceRoute{
 			{Path: "/settings", Menu: "Combo Access", Description: "Manage model combos and API key access."},
@@ -63,6 +64,20 @@ func (a *application) management(raw []byte) (pluginapi.ManagementResponse, erro
 				return managementJSON(200, s.settings)
 			}
 			return managementError(503, "Settings could not be loaded. Restore the settings file and restart CPA; requests are blocked until then.")
+		case managementBase + "/usage-summary":
+			s := a.state.Load()
+			if s == nil || s.unavailable {
+				return managementError(503, "Settings are unavailable.")
+			}
+			values, err := a.usage.summary(s.settings.Limits, time.Now())
+			if err != nil {
+				return managementError(503, "Token usage is unavailable. Check usage storage and reload.")
+			}
+			return managementJSON(200, map[string]any{"revision": s.settings.Revision, "usage": values})
+		case managementBase + "/usage":
+			return a.keyUsage(req.Query.Get("scope"), nil)
+		case managementBase + "/backup-health":
+			return a.backupHealth(req.HostCallbackID)
 		case managementBase + "/models":
 			models, err := a.registeredModels(req.HostCallbackID)
 			if err != nil {
@@ -71,42 +86,47 @@ func (a *application) management(raw []byte) (pluginapi.ManagementResponse, erro
 			return managementJSON(200, map[string][]candidate{"models": models})
 		}
 	}
+	if req.Method == http.MethodPut && req.Path == managementBase+"/usage/reset" {
+		var input struct {
+			Scope    string  `json:"scope"`
+			Revision *uint64 `json:"revision"`
+		}
+		if json.Unmarshal(req.Body, &input) != nil || input.Revision == nil {
+			return managementError(400, "Specify a key and the current settings revision.")
+		}
+		return a.keyUsage(input.Scope, input.Revision)
+	}
 	if req.Method == http.MethodPut && req.Path == managementBase+"/settings" {
 		return a.update(req)
 	}
 	return managementError(404, "Page not found.")
 }
 
-func (a *application) registeredModels(callback string) ([]candidate, error) {
-	if callback == "" {
-		return nil, errors.New("missing CPA callback")
+func (a *application) keyUsage(scope string, resetRevision *uint64) (pluginapi.ManagementResponse, error) {
+	if !scopePattern.MatchString(scope) {
+		return managementError(400, "Invalid key scope.")
 	}
-	var response pluginapi.HostAuthModelsResponse
-	if err := a.call(pluginabi.MethodHostAuthModels, map[string]string{"host_callback_id": callback}, &response); err != nil {
-		return nil, err
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.state.Load()
+	if s == nil || s.unavailable {
+		return managementError(503, "Settings are unavailable.")
 	}
-	seen := map[candidate]bool{}
-	list := []candidate{}
-	for _, creds := range response.Credentials {
-		provider := strings.ToLower(strings.TrimSpace(creds.Provider))
-		if !validProviderID(provider) || provider == "" {
-			continue
-		}
-		for _, name := range creds.Models {
-			option := candidate{Model: name, Provider: provider}
-			if validModelID(name) && !seen[option] {
-				seen[option] = true
-				list = append(list, option)
-			}
-		}
+	if resetRevision != nil && *resetRevision != s.settings.Revision {
+		return managementError(409, "Settings changed. Reload before resetting usage.")
 	}
-	slices.SortFunc(list, func(a, b candidate) int {
-		if byModel := strings.Compare(a.Model, b.Model); byModel != 0 {
-			return byModel
-		}
-		return strings.Compare(a.Provider, b.Provider)
-	})
-	return list, nil
+	limit, ok := s.settings.Limits[scope]
+	if !ok {
+		return managementError(404, "This key has no token limit.")
+	}
+	if resetRevision != nil && a.usage.reset(scope, time.Now()) != nil {
+		return managementError(503, "Could not reset usage. Check usage storage and try again.")
+	}
+	v, err := a.usage.read(scope, limit, time.Now())
+	if err != nil {
+		return managementError(503, "Token usage is unavailable. Check usage storage and reload.")
+	}
+	return managementJSON(200, v)
 }
 
 func (a *application) update(req managementRequest) (pluginapi.ManagementResponse, error) {
@@ -123,16 +143,22 @@ func (a *application) update(req managementRequest) (pluginapi.ManagementRespons
 	if s.Revision != current.settings.Revision {
 		return managementError(409, "Someone else saved settings. Reload the page and try again.")
 	}
-	catalog := map[string]bool{}
-	// Policy-only saves remain available while the upstream catalog is unavailable.
-	if combosChanged(s.Combos, current.settings.Combos) {
+	for _, c := range s.Combos {
+		if a.reserved[strings.ToLower(c.Name)] {
+			return managementError(422, fmt.Sprintf("%q is reserved for another router. Choose a different combo name.", c.Name))
+		}
+	}
+	// Changing the display order or key grants does not change combo definitions.
+	if comboDefinitionsChanged(s.Combos, current.settings.Combos) {
 		list, err := a.registeredModels(req.HostCallbackID)
 		if err != nil {
 			return managementError(503, "Could not check for model name conflicts. Try again.")
 		}
 		available := make(map[candidate]bool, len(list))
+		conflicts := make(map[string][]candidate)
 		for _, option := range list {
-			catalog[strings.ToLower(option.Model)] = true
+			name := strings.ToLower(option.Model)
+			conflicts[name] = append(conflicts[name], option)
 			available[option] = true
 			available[candidate{Model: option.Model}] = true // Older clients send just the model ID.
 		}
@@ -145,6 +171,18 @@ func (a *application) update(req managementRequest) (pluginapi.ManagementRespons
 			old[c.ID] = known
 		}
 		for _, c := range s.Combos {
+			if options := conflicts[strings.ToLower(c.Name)]; len(options) > 0 {
+				providers := make([]string, 0, len(options))
+				for _, option := range options {
+					name := strings.TrimPrefix(option.Provider, "openai-compatible-")
+					if name == "" {
+						name = option.Provider
+					}
+					providers = append(providers, name)
+				}
+				slices.Sort(providers)
+				return managementError(422, fmt.Sprintf("%q is already registered in CPA as model %q by %s. Choose a different combo name, or rename that model alias in Management Center first.", c.Name, options[0].Model, strings.Join(slices.Compact(providers), ", ")))
+			}
 			for _, target := range c.Models {
 				if target.ComboID != "" || old[c.ID][target] || available[target] {
 					continue
@@ -156,12 +194,12 @@ func (a *application) update(req managementRequest) (pluginapi.ManagementRespons
 			}
 		}
 	}
-	for name := range a.reserved {
-		catalog[name] = true
-	}
-	next, err := compileSettings(s, catalog)
+	next, err := compileSettings(s)
 	if err != nil {
 		return managementError(422, err.Error())
+	}
+	if len(next.settings.Limits) > 0 && a.usage.open(a.path, len(current.settings.Limits) == 0) != nil {
+		return managementError(503, "Could not open token usage storage. Existing settings are unchanged.")
 	}
 	next.settings.Revision++
 	if err = persistSettings(a.path, next.settings); err != nil {
@@ -171,10 +209,21 @@ func (a *application) update(req managementRequest) (pluginapi.ManagementRespons
 	return managementJSON(200, next.settings)
 }
 
-func combosChanged(a, b []combo) bool {
-	return !slices.EqualFunc(a, b, func(x, y combo) bool {
-		return x.ID == y.ID && x.Name == y.Name && x.Enabled == y.Enabled && slices.Equal(x.Models, y.Models)
-	})
+func comboDefinitionsChanged(next, current []combo) bool {
+	if len(next) != len(current) {
+		return true
+	}
+	byID := make(map[string]combo, len(current))
+	for _, c := range current {
+		byID[c.ID] = c
+	}
+	for _, c := range next {
+		old, found := byID[c.ID]
+		if !found || c.Name != old.Name || c.Enabled != old.Enabled || !slices.Equal(c.Models, old.Models) {
+			return true
+		}
+	}
+	return false
 }
 
 func serveAsset(name, contentType string) (pluginapi.ManagementResponse, error) {

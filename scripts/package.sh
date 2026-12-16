@@ -31,6 +31,7 @@ while read -r path dir; do
   case "$path" in
     github.com/router-for-me/CLIProxyAPI/v8) name=CLIProxyAPI ;;
     github.com/MoeForge/moego) name=moego ;;
+    github.com/mattn/go-sqlite3) name=go-sqlite3 ;;
     gopkg.in/yaml.v3) name=yaml.v3 ;;
     *) echo "Review license for dependency $path before packaging." >&2; exit 1 ;;
   esac

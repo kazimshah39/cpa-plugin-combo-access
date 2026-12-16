@@ -3,6 +3,7 @@ module cpa-combo-access
 go 1.26.10
 
 require (
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/router-for-me/CLIProxyAPI/v8 v8.1.8
 	gopkg.in/yaml.v3 v3.0.1
 )
