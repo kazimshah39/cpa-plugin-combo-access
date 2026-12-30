@@ -89,7 +89,11 @@ func TestAbandonedOpenClosesLateStream(t *testing.T) {
 			<-release
 			*out.(*pluginapi.HostModelStreamResponse) = pluginapi.HostModelStreamResponse{StatusCode: 200, StreamID: "late"}
 		case pluginabi.MethodHostModelStreamClose:
-			closed <- req.(pluginapi.HostModelStreamCloseRequest).StreamID
+			closeReq := req.(candidateCloseRequest)
+			if closeReq.Outcome != "" {
+				t.Errorf("late stream outcome = %q", closeReq.Outcome)
+			}
+			closed <- closeReq.StreamID
 		default:
 			t.Errorf("unexpected host method: %s", method)
 		}

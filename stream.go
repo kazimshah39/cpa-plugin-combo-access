@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -31,8 +32,15 @@ func emptyStream() error {
 	return rpcFailure(502, "empty_stream", "The upstream stream ended without output.")
 }
 
-func (a *application) closeCandidate(id string) {
-	_ = a.call(pluginabi.MethodHostModelStreamClose, pluginapi.HostModelStreamCloseRequest{StreamID: id}, nil)
+// The SDK's close request does not yet expose the optional outcome. Keep the
+// host stream ID and observation together; no caller or account identity is sent.
+type candidateCloseRequest struct {
+	StreamID string `json:"stream_id"`
+	Outcome  string `json:"outcome,omitempty"`
+}
+
+func (a *application) closeCandidate(id, outcome string) {
+	_ = a.call(pluginabi.MethodHostModelStreamClose, candidateCloseRequest{StreamID: id, Outcome: outcome}, nil)
 }
 
 func (a *application) openCandidate(ctx context.Context, req hostRequest) (pluginapi.HostModelStreamResponse, error) {
@@ -65,7 +73,7 @@ func (a *application) openCandidate(ctx context.Context, req hostRequest) (plugi
 		case opened <- r:
 		case <-ctx.Done():
 			if r.stream.StreamID != "" {
-				a.closeCandidate(r.stream.StreamID)
+				a.closeCandidate(r.stream.StreamID, "")
 			}
 		}
 	}()
@@ -77,15 +85,56 @@ func (a *application) openCandidate(ctx context.Context, req hostRequest) (plugi
 	}
 }
 
-func (a *application) streamCandidate(ctx context.Context, req hostRequest, emit func([]byte) error, attempt *attemptObservation) error {
+func (a *application) streamCandidate(ctx context.Context, req hostRequest, emit func([]byte) error, attempt *attemptObservation) (result error) {
+	outcome := ""
+	committed, forwarded := false, false
+	send := func(payload []byte) error {
+		err := emit(payload)
+		if err == nil && len(payload) != 0 {
+			forwarded = true
+		}
+		return err
+	}
 	attempt.stage = "open"
+	openedAt := time.Now()
 	started, err := a.openCandidate(ctx, req)
 	stop := func() bool { return true }
+	timedOut := func() bool { return ctx.Err() != nil }
+	keepWaiting := func() {}
 	if started.StreamID != "" {
-		close := sync.OnceFunc(func() { a.closeCandidate(started.StreamID) })
-		defer close()
-		stop = context.AfterFunc(ctx, close) // Closing the host stream unblocks stream_read.
-		defer stop()
+		var once sync.Once
+		close := func(reason string) { once.Do(func() { a.closeCandidate(started.StreamID, reason) }) }
+		defer func() {
+			if committed && result != nil {
+				outcome = "interrupted"
+			} else if result == nil && forwarded {
+				outcome = "forwarded"
+			}
+			close(outcome)
+		}()
+		stop = context.AfterFunc(ctx, func() { close("") }) // Closing the host stream unblocks stream_read.
+		defer func() { stop() }()
+		// Hidden thinking proves the model is working. Replace the fixed startup
+		// deadline with a silence limit that restarts on each thinking event.
+		var idle *time.Timer
+		var expired atomic.Bool
+		keepWaiting = func() {
+			if _, limited := ctx.Deadline(); !limited {
+				return
+			}
+			if idle != nil {
+				idle.Reset(comboStartupTimeout)
+				return
+			}
+			if !stop() {
+				return // The startup deadline already closed this stream.
+			}
+			idle = time.AfterFunc(comboStartupTimeout, func() {
+				expired.Store(true)
+				close("")
+			})
+			stop, timedOut = idle.Stop, expired.Load
+		}
 	}
 	if ctx.Err() != nil {
 		return startupTimedOut()
@@ -109,7 +158,7 @@ func (a *application) streamCandidate(ctx context.Context, req hostRequest, emit
 	for {
 		var chunk pluginapi.HostModelStreamReadResponse
 		err := a.call(pluginabi.MethodHostModelStreamRead, pluginapi.HostModelStreamReadRequest{StreamID: started.StreamID}, &chunk)
-		if opening != nil && ctx.Err() != nil {
+		if opening != nil && timedOut() {
 			return startupTimedOut()
 		}
 		if err != nil {
@@ -117,23 +166,29 @@ func (a *application) streamCandidate(ctx context.Context, req hostRequest, emit
 		}
 		if len(chunk.Payload) > 0 {
 			if opening == nil {
-				if err := emit(chunk.Payload); err != nil {
+				if err := send(chunk.Payload); err != nil {
 					return err
 				}
 			} else {
 				attempt.openingChunks = min(maxStartupChunks+1, attempt.openingChunks+1)
 				attempt.openingBytes = min(maxStartupBytes+1, attempt.openingBytes+len(chunk.Payload))
+				opening.thinking = false
 				kind, err := opening.inspect(chunk.Payload)
 				if err != nil {
+					outcome = "failed_before_output"
 					return err
 				}
 				if kind == streamEmptyEnd {
+					outcome = "empty_stream"
 					return emptyStream()
 				}
 				// A large opening is not evidence of failure. Release the original
 				// stream if we cannot keep inspecting it within our bounds.
-				if kind != streamMetadata || !opening.hold(chunk.Payload) {
-					if !stop() || ctx.Err() != nil {
+				// Once the normal window has passed, stop hiding a model that is
+				// still thinking so clients and proxies see a live response.
+				release := opening.thinking && time.Since(openedAt) >= comboStartupTimeout
+				if kind != streamMetadata || release || !opening.hold(chunk.Payload) {
+					if !stop() || timedOut() {
 						return startupTimedOut()
 					}
 					switch kind {
@@ -144,40 +199,50 @@ func (a *application) streamCandidate(ctx context.Context, req hostRequest, emit
 						attempt.commitReason = "unclassified_output"
 					default:
 						attempt.commitReason = "inspection_limit"
+						if release {
+							attempt.commitReason = "thinking"
+						}
 					}
 					attempt.stage = "forward"
+					committed = true
 					for _, saved := range opening.held {
-						if err := emit(saved); err != nil {
+						if err := send(saved); err != nil {
 							return err
 						}
 					}
-					if err := emit(chunk.Payload); err != nil {
+					if err := send(chunk.Payload); err != nil {
 						return err
 					}
 					opening = nil
+				} else if opening.thinking {
+					keepWaiting()
 				}
 			}
 		}
 		if chunk.Error != "" {
+			outcome = "failed_before_output"
 			attempt.streamFailure = streamFailureKind(chunk.Error)
 			return candidateStreamError(chunk.Error)
 		}
 		if chunk.Done {
 			if opening != nil {
 				if len(opening.pending) == 0 {
+					outcome = "empty_stream"
 					return emptyStream()
 				}
 				// An unfinished or unrecognized frame is not a known empty stream.
-				if !stop() || ctx.Err() != nil {
+				if !stop() || timedOut() {
 					return startupTimedOut()
 				}
 				attempt.stage, attempt.commitReason = "forward", "unclassified_end"
+				committed = len(opening.held) > 0
 				for _, saved := range opening.held {
-					if err := emit(saved); err != nil {
+					if err := send(saved); err != nil {
 						return err
 					}
 				}
 			}
+			outcome = ""
 			return nil
 		}
 	}
@@ -190,6 +255,9 @@ type streamOpening struct {
 	// Responses may split one SSE event across host chunks. held preserves
 	// the original chunk boundaries for replay; pending is only for inspection.
 	pending []byte
+	// thinking reports whether the last inspected chunk had a reasoning event
+	// with its text hidden, as Claude sends while it thinks.
+	thinking bool
 }
 
 type streamKind uint8
@@ -381,6 +449,9 @@ func (s *streamOpening) event(name string, data []byte) (streamKind, error) {
 		for field, value := range choice.Delta {
 			if field != "role" && hasStreamValue(value) {
 				return streamOutputReady, nil
+			}
+			if field == "reasoning_content" && string(value) == `""` {
+				s.thinking = true
 			}
 		}
 	}

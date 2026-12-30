@@ -19,7 +19,7 @@ import (
 )
 
 const pluginID = "cpa-combo-access"
-const version = "0.2.3"
+const version = "0.2.4"
 const managementBase = "/v0/management/plugins/" + pluginID
 const resourceBase = "/v0/resource/plugins/" + pluginID
 const openAI = "openai"

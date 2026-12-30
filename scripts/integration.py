@@ -28,6 +28,7 @@ mock_models = ('primary', 'fallback', 'cut', 'early-cut', 'blank', 'filtered', '
                'bad', 'billing', 'quota-403', 'balance-403', 'permission-403', 'bare-403', 'policy-403', 'billing-open', 'billing-cut', 'retry-once', 'retry-always', 'shared', 'alternate')
 codex_models = ('mock-codex-large', 'mock-codex-terminal', 'mock-codex-split', 'mock-codex-metadata', 'mock-codex-empty')
 codex_failure_models = {'mock-codex-cut': 'missing_completion', 'mock-codex-failed': 'provider_error'}
+codex_before_output = 'mock-codex-before-output'
 billing_error = {'error': {'message': 'Add credits at https://billing.example.test/private',
                            'type': 'insufficient_funds'}}
 base = '/v0/management/plugins/cpa-combo-access'
@@ -59,7 +60,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
         if quota_router and model == routing_model:
             assert self.headers.get('Authorization') == 'Bearer ' + quota_token
             return self.send_codex('mock-codex-empty' if 'fixture-empty' in json.dumps(body) else model)
-        if model in codex_models or model in codex_failure_models:
+        if model in codex_models or model in codex_failure_models or model == codex_before_output:
             return self.send_codex(model)
         if model == 'primary' or (model == 'shared' and self.path.startswith('/backup/')):
             return self.send(429, {'error': {'message': 'rate limit', 'type': 'rate_limit_error'}})
@@ -129,7 +130,13 @@ class Mock(http.server.BaseHTTPRequestHandler):
         frame({'type': 'response.created', 'response': response})
         if model == 'mock-codex-metadata':
             frame({'type': 'response.metadata', 'metadata': {}})
-        if model not in ('mock-codex-terminal', 'mock-codex-empty'):
+        if model not in ('mock-codex-terminal', 'mock-codex-empty', codex_before_output):
+            frame({'type': 'response.output_item.added', 'output_index': 0,
+                   'item': {'id': 'msg_mock', 'type': 'message', 'role': 'assistant',
+                            'status': 'in_progress', 'content': []}})
+            frame({'type': 'response.content_part.added', 'item_id': 'msg_mock',
+                   'output_index': 0, 'content_index': 0,
+                   'part': {'type': 'output_text', 'text': '', 'annotations': []}})
             delta = {'type': 'response.output_text.delta', 'item_id': 'msg_mock', 'output_index': 0,
                      'content_index': 0, 'delta': 'codex fixture answer'}
             if model == 'mock-codex-split':
@@ -138,7 +145,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
                                  + b'\ndata: "delta":' + last.encode() + b'\n\n')
             else:
                 frame(delta)
-        if model in codex_failure_models:
+        if model in codex_failure_models or model == codex_before_output:
             if model == 'mock-codex-failed':
                 response.update(status='failed', error={'code': 'invalid_prompt', 'message': 'private-codex-failure-marker'})
                 frame({'type': 'response.failed', 'response': response})
@@ -189,7 +196,7 @@ def configure_quota_fixture(tmp, config, plugins):
     shutil.copy2(quota_router, plugins / pathlib.Path(quota_router).name)
     config['plugins']['configs']['quota-first-router'] = {'enabled': True, 'priority': 100}
     config['observability'] = {'usage': {'usage-statistics-enabled': True}}
-    config['oauth']['excluded-models'] = {'codex': [*codex_models, *codex_failure_models]}
+    config['oauth']['excluded-models'] = {'codex': [*codex_models, *codex_failure_models, codex_before_output]}
     cert, key = tmp / 'fixture.pem', tmp / 'fixture.key'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                     '-subj', '/CN=chatgpt.com', '-addext', 'subjectAltName=DNS:chatgpt.com',
@@ -232,7 +239,7 @@ def run(tmp, mock):
                             {'name': 'backup-provider', 'base-url': f'http://127.0.0.1:{mock.server_port}/backup/v1', 'keys': [{'api-key':'mock-backup'}], 'models': [{'name':'shared','alias':'shared'}]}],
                            'codex': [{'name': 'mock-codex', 'base-url': f'http://127.0.0.1:{mock.server_port}',
                                       'keys': [{'api-key': 'mock-codex-credential'}],
-                                      'models': [{'name': m, 'alias': m} for m in (*codex_models, *codex_failure_models)]}]},
+                                      'models': [{'name': m, 'alias': m} for m in (*codex_models, *codex_failure_models, codex_before_output)]}]},
               'plugins': {'enabled': True, 'dir': config_root + '/plugins', 'configs': {'cpa-combo-access': {'enabled': True, 'state_file': config_root + '/plugins/data/settings.json', 'reserved_aliases': ['Legacy.Alias']}}}}
     if store_url:
         if store_url != 'official':
@@ -517,6 +524,11 @@ def run(tmp, mock):
                 else:
                     assert b'codex fixture answer' in direct and b'codex fixture answer' in combo
         print('Native Codex: large metadata, terminal-only output, metadata, multiline SSE, and real emptiness passed.', flush=True)
+        s = save({**s, 'combos': [{**s['combos'][0], 'models': [{'model': codex_before_output, 'provider': 'codex'}, 'fallback']}]})
+        for response in (False, True):
+            calls.clear()
+            status, payload = invoke(stream=True, response=response)
+            assert status == 200 and calls == [codex_before_output, 'fallback'] and b'mock output' in payload, (response, status, calls, payload)
         for first, kind in codex_failure_models.items():
             s = save({**s, 'combos': [{**s['combos'][0], 'models': [{'model': first, 'provider': 'codex'}, 'fallback']}]})
             for response in (False, True):
@@ -668,7 +680,7 @@ def run(tmp, mock):
         }
         s = save({**s, 'combos': [root_combo, child, leaf, disabled],
                   'keys': {scope(keys[key]): policy for key, policy in rules.items()}})
-        model_ids = set(mock_models) | set(codex_models) | set(codex_failure_models)
+        model_ids = set(mock_models) | set(codex_models) | set(codex_failure_models) | {codex_before_output}
         if quota_router:
             fixture_models = {m['model'] for m in request(base + '/models', 'management')[1]['models']
                               if m['provider'] == 'codex'}
